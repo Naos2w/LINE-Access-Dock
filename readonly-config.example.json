@@ -1,0 +1,11 @@
+{
+  "send_enabled": false,
+  "dry_run_default": true,
+  "start_tray": false,
+  "auto_popout": false,
+  "hand_back_focus": false,
+  "read_opens_chat": false,
+  "switch_main_chat": false,
+  "redact_messages": true,
+  "chats": []
+}

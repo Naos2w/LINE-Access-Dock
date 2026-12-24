@@ -1,0 +1,19 @@
+name: Windows CI
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -c constraints.txt -r requirements.txt
+      - run: python -m unittest discover -s tests -v
+      - run: python -m py_compile access_dock.py access_manager.py readonly_server.py
+      - shell: powershell
+        run: |
+          & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /optimize+ /platform:x64 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /out:LineDockWatcher.exe LineDockWatcher.cs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

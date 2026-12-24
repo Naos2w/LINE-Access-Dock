@@ -1,0 +1,30 @@
+# LINE Access Dock
+
+A Windows companion for manually managing AI read-only access to LINE Desktop.
+
+[繁體中文](README.md)
+
+- A small AI button expands the local permission panel; collapsing stops chat-list scans.
+- Batch grants and revocations with a single Apply, local backups and restore previews.
+- Optional current-user Windows startup watcher, with no continuous chat synchronization.
+- Dedicated MCP adapter exposes only `get_status`, `list_allowed_chats`, and `read_messages`.
+
+## Requirements and install
+
+Windows x64, LINE Desktop, Python 3.12, Git, and the .NET Framework C# compiler.
+
+```powershell
+.\Install.ps1 -AutoStart -StartNow
+```
+
+Omit `-AutoStart` for manual launch. Existing installations' shortcuts are not overwritten. An empty local policy is created on first install; never commit the real policy, logs, backups or credentials.
+
+For MCP integration, configure a stdio client to launch the checkout's `.venv\Scripts\python.exe` with the absolute path to `readonly_server.py`. Only allow the three tools above. The installer does not edit client configuration.
+
+## Safety and limitations
+
+No message sending, DLL injection, LINE modification, or background chat synchronization. The adapter only reads already-open, explicitly allowed chats; group chats may need separate windows. Name-based identity and upstream UI changes have limitations; do not authorize ambiguous or truncated names. Unread-state preservation cannot be guaranteed for every LINE version.
+
+To update, run `Uninstall.ps1` to stop this checkout's UI and remove its shortcuts, disconnect any running MCP client, pull changes with `git pull --ff-only`, and reinstall. Local configuration and backups are retained.
+
+Run synthetic tests using `.\.venv\Scripts\python.exe -m unittest discover -s tests -v`. Upstream: [accessible-LINE](https://github.com/tingtmu/accessible-LINE) 2.8.0, pinned to `0bdde66e9e2e6169f4a3252194b5762ae638b4d4`; MIT notice: [LICENSE-UPSTREAM](LICENSE-UPSTREAM). Not affiliated with LINE.

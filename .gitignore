@@ -1,0 +1,26 @@
+# Local runtime, personal LINE permissions and audit data
+.venv/
+__pycache__/
+*.py[cod]
+*.exe
+*.dll
+*.lnk
+*.log
+*.jsonl
+readonly-config.json
+access-manager-backups/
+.access-manager.lock
+dock-theme.txt
+watcher-self-test.txt
+*.tmp
+*.bak
+*.backup.*
+*.phase*-backup.py
+.env
+.env.*
+!.env.example
+.pytest_cache/
+.coverage
+dist/
+build/
+source/
