@@ -2,7 +2,8 @@ param([switch]$Legacy, [switch]$NoShortcuts)
 $ErrorActionPreference = 'Stop'
 if ($Legacy -and $NoShortcuts) { throw 'Legacy install requires a clean Windows runner.' }
 $repo = Split-Path -Parent $PSScriptRoot
-$zip = Get-ChildItem -LiteralPath (Join-Path $repo 'dist') -Filter '*.zip' | Select-Object -First 1
+$version = (Get-Content -LiteralPath (Join-Path $repo 'VERSION') -Raw).Trim()
+$zip = Get-Item -LiteralPath (Join-Path $repo "dist\LINE-Access-Dock-v$version-windows-x64.zip")
 if (!$zip) { throw 'Build the package first.' }
 $expected = ((Get-Content (Join-Path $repo 'dist\SHA256SUMS.txt') -Raw).Trim() -split '\s+')[0]
 if ((Get-FileHash $zip.FullName -Algorithm SHA256).Hash -ne $expected) { throw 'ZIP checksum mismatch.' }
@@ -39,7 +40,7 @@ try {
     if (!$NoShortcuts) { Assert-Links $false }
     if ($Legacy) {
         $oldZip = Join-Path $root 'legacy.zip'
-        & git -C $repo archive --format=zip "--output=$oldZip" 1f42454b882c1381d1a03849a299cd2c287ddb3f
+        & git -C $repo archive --format=zip "--output=$oldZip" v0.1.0
         if ($LASTEXITCODE) { throw 'Cannot archive pre-release baseline.' }
         Expand-Archive -LiteralPath $oldZip -DestinationPath $root -Force
     } else {

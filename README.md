@@ -56,3 +56,6 @@ ZIP 升級：先中斷 MCP 連線、執行舊版 Uninstall.ps1，再驗證新版
 ## 上游
 
 使用 [tingtmu/accessible-LINE](https://github.com/tingtmu/accessible-LINE) 2.8.0，固定 commit `0bdde66e9e2e6169f4a3252194b5762ae638b4d4`。上游 MIT 授權見 [LICENSE-UPSTREAM](LICENSE-UPSTREAM)。本專案不是 LINE 官方產品。
+
+### 版本檢查
+v0.1.1 起，可在 Dock「編輯」中按「檢查更新」。僅按需連線至公開 GitHub Release，需確認後才下載及升級；不傳送聊天室或設定。若 MCP 尚未中斷、Git 開發目錄、相依套件、Watcher 或封裝清單異動，請使用手動升級。校驗 GitHub Release 的 SHA-256，並在檔案替換失敗時嘗試回復原程式碼；雜湊並非獨立數位簽章。v0.1.0 須先依前述方式手動升級。

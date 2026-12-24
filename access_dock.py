@@ -590,6 +590,7 @@ class Dock:
         tk.Label(nav,text=f"已授權 {len(names)}",fg=p["accent"],bg=p["base"]).pack(side="left",padx=3)
         self.edit_pending_btn=ttk.Button(nav,text=f"待選 {len(self.pending)+len(self.intents)}",width=8,command=self.toggle_review)
         self.edit_pending_btn.pack(side="right")
+        ttk.Button(f,text="檢查更新",command=self.check_update).pack(fill="x",padx=4,pady=2)
         ttk.Label(f,text="選取要撤銷的授權（不刪除聊天室）",wraplength=232).pack(fill="x",padx=4,pady=(2,4))
         view=self.list_widget(f)
         def format_row(n):
@@ -627,6 +628,46 @@ class Dock:
         ttk.Button(row,text="全選／取消",command=all_revoke).pack(side="left")
         ttk.Button(row,text="復原",command=self.open_backups,width=5).pack(side="right")
         ttk.Button(row,text="備份",command=self.backup_now,width=5).pack(side="right",padx=3)
+
+    def check_update(self):
+        if self.modal or self.pending or self.intents or self.commit_requested or self.restore_data:
+            self.status.set("請先套用或清除待選項目")
+            return
+        import updater
+        import os
+        import subprocess
+        import sys
+        self.modal=True
+        self.status.set("正在檢查版本…")
+        result=queue.Queue()
+        def worker():
+            try:
+                current=(ROOT/"VERSION").read_text(encoding="ascii").strip()
+                result.put((updater.check_latest(current),None))
+            except Exception:
+                result.put((None,"無法檢查版本"))
+        threading.Thread(target=worker,daemon=True).start()
+        def ready():
+            if self.closed:
+                return
+            try:
+                info,error=result.get_nowait()
+            except queue.Empty:
+                self.root.after(150,ready)
+                return
+            try:
+                if error:
+                    self.status.set(error)
+                elif not info:
+                    self.status.set("目前已是最新版本")
+                elif (ROOT/".git").exists():
+                    messagebox.showinfo("LINE Access Dock",f"v{info[0]} 可更新。Git 開發目錄請使用 git pull 及 Install.ps1。",parent=self.root)
+                elif messagebox.askyesno("LINE Access Dock",f"更新至 v{info[0]}？請先中斷 MCP 連線。Dock 將重新啟動，LINE 與本機授權不會被變更。",parent=self.root):
+                    subprocess.Popen([sys.executable,str(ROOT/"updater.py"),"--confirmed",info[0],info[1],str(os.getpid())],cwd=ROOT)
+                    self.close()
+            finally:
+                self.modal=False
+        self.root.after(150,ready)
 
     def backup_now(self):
         try:

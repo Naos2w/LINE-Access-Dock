@@ -24,3 +24,5 @@ watcher-self-test.txt
 dist/
 build/
 source/
+
+.update.lock

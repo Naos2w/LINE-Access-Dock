@@ -11,7 +11,7 @@ FILES = (
     "Install.ps1", "Uninstall.ps1", "LineDockWatcher.cs",
     "access_dock.py", "access_manager.py", "readonly_server.py",
     "readonly-config.example.json", "requirements.txt", "constraints.txt",
-    "tests/test_policy.py", "tests/test_mcp_surface.py",
+    "tests/test_policy.py", "tests/test_mcp_surface.py", "updater.py", "tests/test_updater.py",
 )
 
 def blob(name):

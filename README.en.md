@@ -38,3 +38,6 @@ To update, run `Uninstall.ps1` to stop this checkout's UI and remove its shortcu
 For a ZIP upgrade: disconnect the MCP client, run the old Uninstall.ps1, verify the new ZIP checksum, extract over the existing installation directory, then run Install.ps1 with your preferred flags. Keep a separate local backup of the old source and readonly-config.json. Uninstall preserves the local venv, configuration and backups. NoShortcuts is for isolated tests and cannot launch the UI.
 
 Run synthetic tests using `.\.venv\Scripts\python.exe -m unittest discover -s tests -v`. Upstream: [accessible-LINE](https://github.com/tingtmu/accessible-LINE) 2.8.0, pinned to `0bdde66e9e2e6169f4a3252194b5762ae638b4d4`; MIT notice: [LICENSE-UPSTREAM](LICENSE-UPSTREAM). Not affiliated with LINE.
+
+### Update checks
+From v0.1.1, open Edit > Check update. The public GitHub release is queried only on demand; confirmation is required before downloading and applying. No chat data is transmitted. Disconnect MCP first. Use manual upgrade for Git checkouts, changed dependencies, watcher source, or package manifest. Release SHA-256 is verified (not an independent signature); failed source replacement attempts rollback. v0.1.0 requires a manual upgrade first.
