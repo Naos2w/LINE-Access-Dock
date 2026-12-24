@@ -15,6 +15,10 @@ Windows 桌面 LINE 的本機 AI 唯讀授權工具。
 
 這是透過 Windows UI Automation 實作的非官方外掛，不修改 LINE、不注入 DLL、不發送訊息、不自動同步。授權資料及稽核紀錄保存於本機，不包含於 Git。授權依聊天室名稱辨識；同名及變動位置會阻擋，仍請避免授權同名或名稱遭截斷的聊天室。可讀正文僅限使用者已開啟且已授權的聊天室；群組可能需要另開視窗。上游介面更新可能導致相容性問題。已讀狀態不保證所有 LINE 版本均完全不變。
 
+## 下載
+
+由 [GitHub Releases](https://github.com/Naos2w/LINE-Access-Dock/releases) 下載版本 ZIP 與 SHA256SUMS.txt，以 Get-FileHash -Algorithm SHA256 比對雜湊後解壓到專用資料夾。套件不含預先編譯的執行檔，安裝需要 64 位元 Python 3.12、Git 與網路以取得固定版本相依套件。請先閱讀腳本。
+
 ## 安裝
 
 需要 Windows x64、LINE Desktop、Python 3.12、Git 及 .NET Framework C# compiler。先 clone 專案，再執行：
@@ -34,6 +38,8 @@ Windows 桌面 LINE 的本機 AI 唯讀授權工具。
 ## 更新與解除安裝
 
 先執行 `Uninstall.ps1` 停止此 checkout 的 UI／監聽器並移除其捷徑；保留本機授權設定與備份。其後 `git pull --ff-only`，重新執行安裝。若有 MCP client 正使用該 server，也請先停止連線。解除安裝不會刪除 LINE 或對話紀錄，也不刪除本機授權資料。
+
+ZIP 升級：先中斷 MCP 連線、執行舊版 Uninstall.ps1，再驗證新版 ZIP 雜湊並解壓覆蓋原安裝目錄，重新執行 Install.ps1。建議另外備份舊程式與本機授權設定。解除安裝保留虛擬環境、授權設定及備份，不會刪除 LINE 資料。NoShortcuts 專供隔離測試，不允許啟動介面。
 
 ## 開發與測試
 

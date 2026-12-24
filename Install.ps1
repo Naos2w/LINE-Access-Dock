@@ -1,9 +1,10 @@
 param(
     [string]$PythonExecutable = 'python',
     [switch]$AutoStart,
-    [switch]$StartNow
+    [switch]$StartNow, [switch]$NoShortcuts
 )
 $ErrorActionPreference = 'Stop'
+if ($NoShortcuts -and ($AutoStart -or $StartNow)) { throw 'NoShortcuts cannot be combined with AutoStart or StartNow.' }
 $root = $PSScriptRoot
 $python = Join-Path $root '.venv\Scripts\python.exe'
 $pythonw = Join-Path $root '.venv\Scripts\pythonw.exe'
@@ -14,7 +15,7 @@ $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (!(Test-Path $csc)) { throw '64-bit .NET Framework C# compiler is required.' }
 $startMenu = Join-Path ([Environment]::GetFolderPath('Programs')) 'LINE Access Dock.lnk'
 $startup = Join-Path ([Environment]::GetFolderPath('Startup')) 'LINE Access Dock Watcher.lnk'
-$ws = New-Object -ComObject WScript.Shell
+if (!$NoShortcuts) { $ws = New-Object -ComObject WScript.Shell }
 function Check-Link($path,$target,$arguments) {
     if (Test-Path -LiteralPath $path) {
         $existing = $ws.CreateShortcut($path)
@@ -24,9 +25,14 @@ function Check-Link($path,$target,$arguments) {
     }
 }
 $arguments = '"' + $script + '"'
-Check-Link $startMenu $pythonw $arguments
+if (!$NoShortcuts) { Check-Link $startMenu $pythonw $arguments }
 if ($AutoStart) { Check-Link $startup $watcher '' }
-if (Get-Process -Name LineDockWatcher -ErrorAction SilentlyContinue) {
+if (Get-CimInstance Win32_Process | Where-Object {
+    ($_.Name -eq 'LineDockWatcher.exe' -and $_.ExecutablePath -eq $watcher) -or
+    ($_.Name -in @('python.exe','pythonw.exe') -and
+     ($_.CommandLine -like ('*"' + $script + '"*') -or
+      $_.CommandLine -like ('*"' + (Join-Path $root 'readonly_server.py') + '"*')))
+}) {
     throw 'Close the existing LINE Access Dock watcher before installing/updating.'
 }
 if (!(Test-Path $python)) {
@@ -35,6 +41,8 @@ if (!(Test-Path $python)) {
     & $PythonExecutable -m venv (Join-Path $root '.venv')
     if ($LASTEXITCODE) { throw 'venv creation failed.' }
 }
+& $python -c "import sys; assert sys.version_info[:2] == (3, 12) and sys.maxsize > 2**32, '64-bit Python 3.12 required'"
+if ($LASTEXITCODE) { throw 'Existing venv must use 64-bit Python 3.12.' }
 & $python -m pip install -c (Join-Path $root 'constraints.txt') -r (Join-Path $root 'requirements.txt')
 if ($LASTEXITCODE) { throw 'Dependency installation failed.' }
 if (!(Test-Path -LiteralPath $cfg)) {
@@ -51,7 +59,7 @@ function Set-Link($path,$target,$argsText) {
     $s.WorkingDirectory = $root
     $s.Save()
 }
-Set-Link $startMenu $pythonw $arguments
+if (!$NoShortcuts) { Set-Link $startMenu $pythonw $arguments }
 if ($AutoStart) { Set-Link $startup $watcher '' }
 if ($StartNow) {
     if ($AutoStart) { Start-Process -FilePath $watcher }

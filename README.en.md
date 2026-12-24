@@ -9,6 +9,10 @@ A Windows companion for manually managing AI read-only access to LINE Desktop.
 - Optional current-user Windows startup watcher, with no continuous chat synchronization.
 - Dedicated MCP adapter exposes only `get_status`, `list_allowed_chats`, and `read_messages`.
 
+## Download and install
+
+Download the versioned ZIP and SHA256SUMS.txt from [Releases](https://github.com/Naos2w/LINE-Access-Dock/releases). Compare the ZIP hash with Get-FileHash -Algorithm SHA256 before extracting to a dedicated user-owned folder. This source installer requires Git and network access for pinned dependencies; no prebuilt executable is bundled. Use 64-bit Python 3.12. Review scripts before running them.
+
 ## Requirements and install
 
 Windows x64, LINE Desktop, Python 3.12, Git, and the .NET Framework C# compiler.
@@ -30,5 +34,7 @@ Original project code is licensed under [MIT](LICENSE). The upstream MIT notice 
 No message sending, DLL injection, LINE modification, or background chat synchronization. The adapter only reads already-open, explicitly allowed chats; group chats may need separate windows. Name-based identity and upstream UI changes have limitations; do not authorize ambiguous or truncated names. Unread-state preservation cannot be guaranteed for every LINE version.
 
 To update, run `Uninstall.ps1` to stop this checkout's UI and remove its shortcuts, disconnect any running MCP client, pull changes with `git pull --ff-only`, and reinstall. Local configuration and backups are retained.
+
+For a ZIP upgrade: disconnect the MCP client, run the old Uninstall.ps1, verify the new ZIP checksum, extract over the existing installation directory, then run Install.ps1 with your preferred flags. Keep a separate local backup of the old source and readonly-config.json. Uninstall preserves the local venv, configuration and backups. NoShortcuts is for isolated tests and cannot launch the UI.
 
 Run synthetic tests using `.\.venv\Scripts\python.exe -m unittest discover -s tests -v`. Upstream: [accessible-LINE](https://github.com/tingtmu/accessible-LINE) 2.8.0, pinned to `0bdde66e9e2e6169f4a3252194b5762ae638b4d4`; MIT notice: [LICENSE-UPSTREAM](LICENSE-UPSTREAM). Not affiliated with LINE.
