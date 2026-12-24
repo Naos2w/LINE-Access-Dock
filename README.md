@@ -43,6 +43,10 @@ Windows 桌面 LINE 的本機 AI 唯讀授權工具。
 
 測試使用合成聊天室名稱及暫存設定，不需要登入 LINE，不讀取實際對話。
 
+## 授權
+
+本專案自製程式碼採 [MIT License](LICENSE)。上游授權聲明另見 `LICENSE-UPSTREAM`。
+
 ## 上游
 
 使用 [tingtmu/accessible-LINE](https://github.com/tingtmu/accessible-LINE) 2.8.0，固定 commit `0bdde66e9e2e6169f4a3252194b5762ae638b4d4`。上游 MIT 授權見 [LICENSE-UPSTREAM](LICENSE-UPSTREAM)。本專案不是 LINE 官方產品。

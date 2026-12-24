@@ -21,6 +21,10 @@ Omit `-AutoStart` for manual launch. Existing installations' shortcuts are not o
 
 For MCP integration, configure a stdio client to launch the checkout's `.venv\Scripts\python.exe` with the absolute path to `readonly_server.py`. Only allow the three tools above. The installer does not edit client configuration.
 
+## License
+
+Original project code is licensed under [MIT](LICENSE). The upstream MIT notice is preserved in [LICENSE-UPSTREAM](LICENSE-UPSTREAM).
+
 ## Safety and limitations
 
 No message sending, DLL injection, LINE modification, or background chat synchronization. The adapter only reads already-open, explicitly allowed chats; group chats may need separate windows. Name-based identity and upstream UI changes have limitations; do not authorize ambiguous or truncated names. Unread-state preservation cannot be guaranteed for every LINE version.
