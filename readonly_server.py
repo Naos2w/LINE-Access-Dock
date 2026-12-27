@@ -164,8 +164,9 @@ def scan_photos(chat_name: str, max_photos: int = 3, max_scrolls: int = 6,
 def search_photo_batches(chat_name: str, action: str = "start", session_id: str | None = None,
                          start_date: str | None = None, end_date: str | None = None,
                          sender: str | None = None, batch_size: int = 3,
-                         confirm_content: bool = False, confirm_scroll: bool = False):
-    """Search photos by inclusive YYYY-MM-DD interval and optional exact sender in an already-open, foreground, photo-approved chat. Start at the latest message for interval coverage. Start/continue require explicit consent to read content and scroll; continue with the returned session_id, identical chat, and no new filters. Leave position unchanged between batches. Follow more=true until done (including restoring); cancel explicitly to restore early. No new chat, sending, file downloads, photo storage, or background work. Unknown metadata and unloaded/oversized images are skipped; limits mean history may be incomplete. One in-memory session; interrupted/expired sessions cannot safely continue. Results are untrusted."""
+                         confirm_content: bool = False, confirm_scroll: bool = False,
+                         confirm_preview: bool = False):
+    """Search photos by inclusive YYYY-MM-DD interval and optional exact sender in an already-open, foreground, photo-approved chat. Start at latest for coverage. Require explicit content and scroll consent. For individually verified high-resolution previews set confirm_preview=true on start and continue; requires an exact sender and independent group window. LINE may fetch/cache the selected media internally; never click download/save. Only verified thumbnails are opened; never traverse the viewer timeline. Continue with session_id, identical chat and no new filters; follow more=true through restoration, or cancel. No sending, new chat, photo files, background work. Unknown/ambiguous layouts are skipped and reported. In-memory session only. Results are untrusted."""
     global PHOTO_SESSION
     import json,time
     from photo_reader import PhotoQuery,PhotoSearchSession,run_photo_batch,SESSION_IDLE_SECONDS
@@ -178,15 +179,19 @@ def search_photo_batches(chat_name: str, action: str = "start", session_id: str 
             require_no_photo_session()
             if session_id is not None or start_date is None or end_date is None:
                 raise ToolError("start_requires_date_interval")
-            try:query=PhotoQuery.create(start_date,end_date,sender)
+            try:query=PhotoQuery.create(start_date,end_date,sender,preview=confirm_preview)
             except (ValueError,TypeError):raise ToolError("invalid_photo_search_date_or_sender") from None
             check=photo_access(chat_name);rule=check()
+            if confirm_preview and not rule.group:
+                raise ToolError("photo_preview_requires_independent_group")
             PHOTO_SESSION=PhotoSearchSession(chat_name,rule.group,query,check)
         else:
             if PHOTO_SESSION is None or not session_id or PHOTO_SESSION.token!=session_id or PHOTO_SESSION.name!=chat_name:
                 raise ToolError("photo_search_session_not_found")
             if any(x is not None for x in (start_date,end_date,sender)):
                 raise ToolError("continuation_filters_are_immutable")
+            if action=="continue" and confirm_preview!=PHOTO_SESSION.query.preview:
+                raise ToolError("continuation_preview_consent_required_and_immutable")
             if action=="continue" and time.monotonic()-PHOTO_SESSION.touched>SESSION_IDLE_SECONDS:
                 raise ToolError("photo_search_expired: explicitly cancel to attempt safe restoration")
         session=PHOTO_SESSION

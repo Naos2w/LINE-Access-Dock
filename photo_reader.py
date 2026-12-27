@@ -1,4 +1,4 @@
-"""On-demand visible photo message crops. No LINE input, scrolling, cache or disk images."""
+"""On-demand authorized LINE photo reads, bounded scrolling and opt-in preview; no sending or image files."""
 from __future__ import annotations
 import base64
 import hashlib
@@ -9,6 +9,8 @@ from pathlib import Path
 import tempfile
 import threading
 import time
+from collections import Counter
+from statistics import median
 
 POLICY = "photo-permissions.json"
 MAX_PIXELS = 12_000_000
@@ -143,6 +145,16 @@ def snapshot(name, group, include_scroll=False, query=None):
     else:
         rects,anchors,nearby,details=filtered_photo_rows(lst,client,query)
     foreground_uncovered(hwnd,rects)
+    if query is not None and query.preview:
+        from PIL import ImageGrab
+        observations=[]
+        for key,full,clip,day,sender in details[6]:
+            layout=None
+            if min(clip[2]-clip[0],clip[3]-clip[1])>=65:
+                with ImageGrab.grab(bbox=clip,all_screens=True) as crop:
+                    layout=detect_layout(crop,clip[1]>full[1],clip[3]<full[3])
+            observations.append((key,full,clip,day,sender,layout or None))
+        details=details[:6]+(tuple(observations),)
     basic=(hwnd,known.pid,client,rects)
     if not include_scroll:
         return basic
@@ -543,8 +555,9 @@ class PhotoQuery:
     end: date
     sender: str | None
     today: date
+    preview: bool=False
     @classmethod
-    def create(cls,start,end,sender=None,today=None):
+    def create(cls,start,end,sender=None,today=None,preview=False):
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2}",start) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}",end):
             raise ValueError("Use YYYY-MM-DD dates")
         a,b=date.fromisoformat(start),date.fromisoformat(end)
@@ -553,7 +566,8 @@ class PhotoQuery:
             raise ValueError("Invalid or overlong date range")
         if sender is not None and (not sender.strip() or len(sender)>150):
             raise ValueError("Invalid exact sender")
-        return cls(a,b,sender,today)
+        if preview and sender is None:raise ValueError("Preview requires exact sender")
+        return cls(a,b,sender,today,bool(preview))
 
 def filtered_photo_rows(lst,client,query):
     """Attach only verified date/sender context to eligible photo rows.
@@ -563,6 +577,7 @@ def filtered_photo_rows(lst,client,query):
     """
     bounds=tuple(lst.rect())
     visible=[]; anchors=[]; nearest=None; current=None; previous=None
+    preview_rows=[];row_keys=set();ambiguous_keys=set()
     dates=[]; unresolved=False; unavailable=0; unknown=0; last_bottom=None
     last_top=None
     for node in lst.children():
@@ -582,20 +597,32 @@ def filtered_photo_rows(lst,client,query):
                 raise ValueError("Chronological order not verified")
             current=parsed
             if parsed is not None:previous=parsed
-            else:unresolved=True
             if shown and current is not None:dates.append(current)
             continue
-        if shown:
-            if current is not None:dates.append(current)
-            else:unresolved=True
+        if shown and current is not None:dates.append(current)
         sender,is_photo=photo_sender(name)
         if not is_photo:continue
+        # Known out-of-scope dates or senders cannot affect this query's coverage.
+        if current is not None and not query.start<=current<=query.end:continue
+        if query.sender is not None and sender is not None and sender!=query.sender:continue
         if current is None or (query.sender is not None and sender is None):
-            if shown:unknown+=1
-            continue
-        if not query.start<=current<=query.end or (query.sender is not None and sender!=query.sender):
+            if shown:
+                unknown+=1;unresolved=True
             continue
         l,t,r,b=rect
+        if query.preview:
+            key=(hashlib.sha256(name.encode("utf-8")).digest(),current.isoformat(),r-l,b-t)
+            if key in row_keys:ambiguous_keys.add(key)
+            row_keys.add(key)
+            if shown:
+                clip=(max(l,bounds[0],client[0]),max(t,bounds[1],client[1]),
+                    min(r,bounds[2],client[2]),min(b,bounds[3],client[3]))
+                if min(clip[2]-clip[0],clip[3]-clip[1])>0:
+                    preview_rows.append((key,rect,clip,current.isoformat(),sender))
+            if t<bounds[1] and bounds[1]-t<=max(600,bounds[3]-bounds[1]):
+                dist=bounds[1]-t
+                nearest=dist if nearest is None else min(nearest,dist)
+            continue
         if shown and (b-t>bounds[3]-bounds[1] or r-l>bounds[2]-bounds[0]):
             unavailable+=1
         if t<bounds[1] and 48<=b-t<=bounds[3]-bounds[1]:
@@ -615,6 +642,10 @@ def filtered_photo_rows(lst,client,query):
     crossed=bool(dates and min(dates)<query.start)
     latest=last_bottom is not None and last_bottom<=bounds[3]+2
     details=(tuple(visible),crossed,latest,unknown,unavailable,unresolved)
+    if query.preview:
+        preview_rows=tuple(row for row in preview_rows if row[0] not in ambiguous_keys)
+        details=((),crossed,latest,unknown,unavailable,unresolved or bool(ambiguous_keys),preview_rows)
+        return [row[2] for row in preview_rows],tuple(anchors),nearest,details
     return [x[0] for x in visible],tuple(anchors),nearest,details
 
 def image_fingerprint(encoded):
@@ -669,6 +700,7 @@ class PhotoSearchSession:
     restored: bool | None=None
     latest: bool=False
     uncertain: bool=False
+    coverage: object=None
     touched: float=field(default_factory=time.monotonic)
 
 def session_identity(st):
@@ -696,18 +728,28 @@ def session_batch(session,snapshot_fn,grab,wheel,guard,settle,active,search_acti
             raise ValueError("Target window changed")
         return out
     images=[]; meta=[]
+    if session.query.preview and session.coverage is None:
+        session.coverage=AlbumCoverage()
     if cancel:
         session.phase="restoring";session.reason="cancelled"
     batch_rounds=0
     while session.phase=="searching" and search_active():
         st=session.current
-        matches,crossed,_,unknown,unavailable,unresolved=st[7]
+        matches,crossed,_,unknown,unavailable,unresolved=st[7][:6]
+        candidates=[(rect,day,sender,None,None) for rect,day,sender in matches]
+        if session.query.preview:
+            for row_key,full,clip,day,sender,layout in st[7][6]:
+                ids=session.coverage.observe(row_key,layout,clip[0]-full[0],clip[1]-full[1])
+                if layout:
+                    for idx,(l,t,r,b) in zip(ids,layout[0]):
+                        if not session.coverage.is_read(row_key,idx):
+                            candidates.append(((l+clip[0],t+clip[1],r+clip[0],b+clip[1]),day,sender,row_key,idx))
         page_key=hashlib.sha256(repr(st[5]).encode()).digest()
         if page_key not in session.reported_pages:
             session.reported_pages.add(page_key)
             session.unknown+=unknown;session.unavailable+=unavailable
             session.uncertain|=unresolved
-        for rect,day,sender in reversed(matches):
+        for rect,day,sender,row_key,idx in reversed(candidates):
             if len(images)>=batch_size or not search_active():break
             key=(rect,day,sender)
             if key in session.processed:continue
@@ -717,7 +759,9 @@ def session_batch(session,snapshot_fn,grab,wheel,guard,settle,active,search_acti
             if stable()!=st:raise ValueError("Photo layout changed")
             session.processed.add(key)
             if data is None:
-                session.unavailable+=1;continue
+                if not session.query.preview:session.unavailable+=1
+                continue
+            if session.query.preview:session.coverage.mark_read(row_key,idx)
             fp=image_fingerprint(data)
             if any(fp[0]==old[0] for old in session.seen):
                 session.duplicates+=1;continue
@@ -740,6 +784,7 @@ def session_batch(session,snapshot_fn,grab,wheel,guard,settle,active,search_acti
             height=st[4][3]-st[4][1]
             stride=min(4,max(1,int((height-80)/session.delta)))
             if st[6] is not None:stride=min(stride,max(1,int(st[6]/session.delta)-1))
+        if session.query.preview and st[7][6]:stride=1
         guard()
         wheel(st,stride)
         session.history.append(stride);session.rounds+=1;session.notches+=stride;batch_rounds+=1
@@ -771,15 +816,17 @@ def session_batch(session,snapshot_fn,grab,wheel,guard,settle,active,search_acti
             session.history.pop()
     guard()
     session.touched=time.monotonic()
-    complete=(session.phase=="done" and session.reason=="date_range_crossed" and session.latest
-              and session.unknown==0 and session.unavailable==0 and not session.uncertain)
+    coverage=session.coverage.counts() if session.coverage is not None else {}
+    complete=(session.phase=="done" and session.restored is True and session.reason=="date_range_crossed" and session.latest
+              and session.unknown==0 and session.unavailable==0 and not session.uncertain
+              and coverage.get("incomplete_messages",0)==0)
     reason=session.reason if session.phase!="searching" else ("photo_batch_limit" if len(images)>=batch_size else "search_time_or_round_limit")
     return {"session_id":session.token,"phase":session.phase,"reason":reason,
         "count":len(images),"total_unique":session.count,"duplicates_skipped":session.duplicates,"possible_duplicates":session.possible_duplicates,
         "unavailable_candidates":session.unavailable,"unknown_metadata_candidates":session.unknown,
         "rounds":session.rounds,"wheel_notches":session.notches,"position_restored":session.restored,
         "complete_verified":complete,"date_boundary_reached":session.reason=="date_range_crossed","started_at_latest":session.latest,
-        "photos":meta,"order":"newer_to_older","more":session.phase!="done"},images
+        "photos":meta,"order":"newer_to_older","more":session.phase!="done",**coverage},images
 
 def run_photo_batch(session,batch_size=3,cancel=False):
     from accessible_line.worker import UiaWorker
@@ -826,6 +873,12 @@ def run_photo_batch(session,batch_size=3,cancel=False):
             def grab(st,rect):
                 guard()
                 hwnd,_,client,*_=st
+                if session.query.preview:
+                    if state()!=st:raise ValueError("Preview tile layout changed")
+                    def cleanup_guard():
+                        idle.check_always()
+                        if desktop.last_input()!=session.input_tick:raise ValueError("User input")
+                    return capture_preview(hwnd,session.name,rect,guard,cleanup_guard,lambda:state()==st)
                 foreground_uncovered(hwnd,[rect])
                 with ImageGrab.grab(window=hwnd) as img:
                     with crop_client(img,client,rect) as crop:return encode_crop(crop)
@@ -835,3 +888,323 @@ def run_photo_batch(session,batch_size=3,cancel=False):
     worker=UiaWorker()
     try:return worker.call(perform,timeout=49)
     finally:cancelled.set();worker.close()
+
+# Conservative image geometry and cross-viewport album coverage.
+def _distance(a,b):
+    return max(abs(x-y) for x,y in zip(a,b))
+
+def _runs(values, gap=0):
+    if not values:
+        return []
+    out=[];first=last=values[0]
+    for v in values[1:]:
+        if v-last>gap+1:
+            out.append((first,last+1));first=v
+        last=v
+    out.append((first,last+1))
+    return out
+
+def _seam(pixel, coords, background):
+    points=[pixel[x,y] for x,y in coords]
+    if not points:return False
+    color,count=Counter(points).most_common(1)[0]
+    # A uniform neutral separator (including black in the dark theme) is likely
+    # a UI gutter, not an edge internal to a photograph.
+    return (max(color)-min(color)<=12 and count>=len(points)*.62 and
+            (_distance(color,background)<=25 or max(color)<=40))
+
+def detect_tiles(image):
+    """Locate complete image tiles; reject an incomplete or irregular row."""
+    layout=detect_layout(image)
+    return () if not layout else layout[0]
+
+def detect_layout(image,clip_top=False,clip_bottom=False):
+    """Return (tiles, top_edge, bottom_edge, columns, cell_width).
+
+    All boxes and edges are local to the visible crop. A missing edge means
+    that the album continues outside the viewport. Only cells bounded by
+    observed gutters or photo edges are accepted; never click partial cells.
+    """
+    im=image.convert("RGB");w,h=im.size
+    if not (140<=w<=1600 and 80<=h<=1600):return ()
+    px=im.load()
+    edge=[px[x,y] for x in range(int(w*.93),w) for y in range(5,h-5,2)]
+    bg,count=Counter(edge).most_common(1)[0]
+    if count<len(edge)*.6:return ()
+    spans={}
+    left=int(w*.11);right=int(w*.91)
+    for y in range(3,h-3):
+        xs=[x for x in range(left,right) if _distance(px[x,y],bg)>22]
+        if not xs:continue
+        a,b=xs[0],xs[-1]+1
+        if b-a>=w*.30 and len(xs)>=(b-a)*.70:
+            spans[y]=(a,b)
+    bands=[(a,b) for a,b in _runs(sorted(spans),gap=4) if b-a>=65]
+    if len(bands)!=1:return ()
+    top,bottom=bands[0]
+    top_known=top>=8
+    bottom_known=bottom<=h-7
+    if (not top_known and not clip_top) or (not bottom_known and not clip_bottom):return None
+    if not top_known and not bottom_known:return None
+    middle=[spans[y] for y in range(top+3,bottom-3) if y in spans]
+    if not middle:return ()
+    x0=int(median([a for a,b in middle]));x1=int(median([b for a,b in middle]))
+    width=x1-x0;height=bottom-top
+    if width<75 or height<65 or x0<left or x1>=right:return ()
+    aligned=sum(abs(a-x0)<=5 and abs(b-x1)<=5 for a,b in middle)
+    if aligned<len(middle)*.82:return ()
+    cx=(x0+x1)//2
+    vertical=next((x for x in range(cx-3,cx+4)
+        if _seam(px,[(x,y) for y in range(top+4,bottom-4,2)],bg)),None)
+    if vertical is None:
+        if not top_known or not bottom_known or height>width*1.50:return None
+        return (((x0+3,top+3,x1-3,bottom-3),),top,bottom,1,width)
+    side=width/2
+    def horizontal(y0):
+        return next((y for y in range(max(top+2,y0-5),min(bottom-2,y0+6))
+            if _seam(px,[(x,y) for x in range(x0+4,x1-4,2)],bg)),None)
+    if top_known and bottom_known:
+        rows=round(height/side)
+        if not 1<=rows<=8 or abs(height-rows*side)>max(7,side*.10):return None
+        ys=[top]
+        for i in range(1,rows):
+            found=horizontal(round(top+i*height/rows))
+            if found is None:return None
+            ys.append(found)
+        ys.append(bottom)
+    else:
+        edge=top if top_known else bottom
+        direction=1 if top_known else -1
+        ys=[edge]
+        for i in range(1,9):
+            expected=round(edge+direction*i*side)
+            if expected<top+6 or expected>bottom-6:break
+            found=horizontal(expected)
+            if found is None:return None
+            ys.append(found)
+        ys.sort()
+    boxes=[]
+    for a,b in zip(ys,ys[1:]):
+        if abs((b-a)-side)>max(8,side*.12):return None
+        for l,r in ((x0,vertical),(vertical,x1)):
+            if min(r-l,b-a)<55:return None
+            boxes.append((l+3,a+3,r-3,b-3))
+    if not boxes:return None
+    return tuple(boxes),top if top_known else None,bottom if bottom_known else None,2,side
+
+class AlbumCoverage:
+    """Track only geometry and success flags, never retain photographs."""
+    def __init__(self):
+        self.rows={}
+
+    def observe(self,key,layout,dx,dy):
+        row=self.rows.setdefault(key,{"top":None,"bottom":None,"columns":None,
+            "side":None,"cells":[],"read":set(),"invalid":False})
+        if not layout:return ()
+        boxes,top,bottom,columns,side=layout
+        if row["columns"] is not None and (columns!=row["columns"] or abs(side-row["side"])>5):
+            row["invalid"]=True;return ()
+        row["columns"]=columns;row["side"]=side
+        for attr,edge in (("top",top),("bottom",bottom)):
+            if edge is None:continue
+            edge+=dy
+            if row[attr] is not None and abs(row[attr]-edge)>7:
+                row["invalid"]=True;return ()
+            row[attr]=edge
+        ids=[]
+        for l,t,r,b in boxes:
+            center=((l+r)/2+dx,(t+b)/2+dy)
+            matches=[i for i,old in enumerate(row["cells"]) if
+                abs(old[0]-center[0])<=7 and abs(old[1]-center[1])<=7]
+            if len(matches)>1:row["invalid"]=True;return ()
+            if matches:idx=matches[0]
+            else:idx=len(row["cells"]);row["cells"].append(center)
+            ids.append(idx)
+        return tuple(ids)
+
+    def mark_read(self,key,index):
+        self.rows[key]["read"].add(index)
+
+    def is_read(self,key,index):
+        return index in self.rows[key]["read"]
+
+    def expected(self,row):
+        if row["invalid"] or row["top"] is None or row["bottom"] is None:return None
+        if row["columns"]==1:return 1
+        if row["columns"]!=2 or not row["side"]:return None
+        height=row["bottom"]-row["top"]
+        n=round(height/row["side"])
+        if not 1<=n<=8 or abs(height-n*row["side"])>max(9,row["side"]*.12):return None
+        # Ensure every inferred row contains exactly two distinct detected columns.
+        for i in range(n):
+            y=row["top"]+(i+.5)*height/n
+            xs=[x for x,cy in row["cells"] if abs(cy-y)<=max(8,row["side"]*.12)]
+            if len(xs)!=2 or abs(abs(xs[0]-xs[1])-row["side"])>8:return None
+        return n*2
+
+    def counts(self):
+        expected=[self.expected(row) for row in self.rows.values()]
+        return {"photo_messages":len(expected),"tiles_detected":sum(len(row["cells"]) for row in self.rows.values()),
+            "tiles_read":sum(len(row["read"]) for row in self.rows.values()),
+            "incomplete_messages":sum(n is None or len(row["read"])!=n or len(row["cells"])!=n
+                for row,n in zip(self.rows.values(),expected))}
+
+def preview_matches_thumbnail(thumb, preview):
+    """Reject unrelated media: compare a centered cover crop with the thumbnail.
+
+    Comparison tolerates JPEG/resampling and minor borders, but not unrelated
+    photos. This is only a second gate after row and viewer identity checks.
+    """
+    from PIL import Image,ImageOps,ImageChops
+    t=thumb.convert("RGB")
+    p=preview.convert("RGB")
+    if min(t.size+p.size)<48:return False
+    def sample(img):
+        return img.resize((24,24),Image.Resampling.BILINEAR)
+    a=sample(t)
+    if max(hi-lo for lo,hi in a.getextrema())<30:return False
+    for inset in (0,.02,.05):
+        w,h=p.size
+        q=p.crop((int(w*inset),int(h*inset),w-int(w*inset),h-int(h*inset)))
+        for centering in ((.5,.5),(.5,.45),(.5,.55)):
+            b=sample(ImageOps.fit(q,t.size,method=Image.Resampling.BILINEAR,centering=centering))
+            # Ignore rounded thumbnail edges and tiny UI icons.
+            diff=ImageChops.difference(a,b).crop((3,3,21,21))
+            score=diff.get_flattened_data() if hasattr(diff,'get_flattened_data') else diff.getdata()
+            if sum(sum(v) for v in score)/(18*18*3)<=15:return True
+    return False
+
+# Strict, opt-in native LINE media viewer integration.
+def _exe(hwnd):
+    import win32api, win32process
+    process=win32api.OpenProcess(0x1000,False,win32process.GetWindowThreadProcessId(hwnd)[1])
+    try:return Path(win32process.GetModuleFileNameEx(process,0)).resolve()
+    finally:process.Close()
+
+def is_line_viewer_path(executable,chat_exe):
+    """Accept only the observed LINE installation layout or sibling viewer."""
+    import re
+    if executable.name.casefold()!="linemediaplayer.exe" or chat_exe.name.casefold()!="line.exe":return False
+    if executable.parent==chat_exe.parent:return True
+    if tuple(x.casefold() for x in chat_exe.parts[-3:])!=("bin","current","line.exe"):return False
+    root=chat_exe.parent.parent.parent
+    if root.name.casefold()!="line":return False
+    try:parts=executable.relative_to(root).parts
+    except ValueError:return False
+    return (len(parts)==5 and tuple(x.casefold() for x in parts[:3])==("data","plugin","linemediaplayer")
+        and re.fullmatch(r"\d+\.\d+\.\d+\.\d+",parts[3]) is not None
+        and parts[4].casefold()=="linemediaplayer.exe")
+
+def _viewer_identity(hwnd,chat_exe,title):
+    import win32gui,uiautomation as auto
+    if not hwnd or not win32gui.IsWindowVisible(hwnd) or win32gui.GetWindowText(hwnd)!=title:
+        return None
+    try:
+        executable=_exe(hwnd)
+        if not is_line_viewer_path(executable,chat_exe):return None
+        root=auto.ControlFromHandle(hwnd)
+        return root if root.ClassName=="MediaViewerWindow" else None
+    except (OSError,RuntimeError):
+        return None
+
+def _render_region(root,hwnd):
+    queue=[(root,0)];found=[]
+    while queue:
+        item,depth=queue.pop()
+        if item.ClassName=="VideoRenderPanelWidget":
+            found.append(item);continue
+        if depth<8:
+            queue.extend((child,depth+1) for child in item.GetChildren())
+        if len(queue)>200:raise ValueError("Ambiguous media viewer tree")
+    if len(found)!=1:raise ValueError("Ambiguous media render area")
+    q=found[0].BoundingRectangle
+    rect=(q.left,q.top,q.right,q.bottom)
+    if not contains(window_bounds(hwnd),rect) or min(rect[2]-rect[0],rect[3]-rect[1])<96:
+        raise ValueError("Invalid media render area")
+    return rect
+
+def visible_preview_crop(image,thumbnail):
+    """Infer black letterboxing without reading the viewer's other photos."""
+    im=image.convert("RGB");w,h=im.size
+    px=im.load()
+    def lit(samples):return sum(max(p)>35 for p in samples)>=len(samples)*.3
+    ys=[y for y in range(h) if lit([px[x,y] for x in range(w//3,2*w//3,3)])]
+    xs=[x for x in range(w) if lit([px[x,y] for y in range(h//3,2*h//3,3)])]
+    candidates=[]
+    if xs and ys:
+        box=(min(xs),min(ys),max(xs)+1,max(ys)+1)
+        if min(box[2]-box[0],box[3]-box[1])>=96:candidates.append(box)
+    candidates.append((0,0,w,h))
+    for box in candidates:
+        crop=im.crop(box)
+        if preview_matches_thumbnail(thumbnail,crop):return crop
+        crop.close()
+    return None
+
+def capture_preview(chat_hwnd,title,tile,guard,cleanup_guard,verify_tile=lambda:True):
+    """Return a JPEG from a matched preview, or fail without further navigation."""
+    import win32gui,win32con
+    from PIL import ImageGrab
+    from accessible_line.line_ui import LiveDesktop
+    from accessible_line.postinput import LivePoster
+    desk=LiveDesktop()
+    guard()
+    if desk.foreground_window()!=chat_hwnd or win32gui.GetWindowText(chat_hwnd)!=title:
+        raise ValueError("Chat changed before preview")
+    chat_exe=_exe(chat_hwnd)
+    if chat_exe.name.casefold()!="line.exe":raise ValueError("Invalid chat executable")
+    existing=[]
+    def remember(hwnd,_):
+        if win32gui.IsWindowVisible(hwnd) and _viewer_identity(hwnd,chat_exe,title) is not None:existing.append(hwnd)
+        return True
+    win32gui.EnumWindows(remember,None)
+    if existing:raise ValueError("Close existing group preview before searching")
+    foreground_uncovered(chat_hwnd,[tile])
+    viewer=None
+    with ImageGrab.grab(bbox=tile,all_screens=True) as thumbnail:
+        guard()
+        if not verify_tile():raise ValueError("Preview tile changed before click")
+        foreground_uncovered(chat_hwnd,[tile])
+        l,t,r,b=tile
+        try:
+            LivePoster().click(chat_hwnd,(l+r)//2,(t+b)//2)
+            deadline=time.monotonic()+3.0
+            root=None
+            while time.monotonic()<deadline:
+                guard();hwnd=desk.foreground_window()
+                if hwnd!=chat_hwnd:
+                    # Qt may focus the signed media-player process before its
+                    # title and UI Automation tree are initialized.
+                    foreground_exe=_exe(hwnd)
+                    if foreground_exe!=chat_exe and not is_line_viewer_path(foreground_exe,chat_exe):
+                        raise ValueError("Unexpected foreground window")
+                    root=_viewer_identity(hwnd,chat_exe,title)
+                    if root is not None:
+                        viewer=hwnd;break
+                time.sleep(.10)
+            if viewer is None:raise UnavailablePhoto("Photo preview not opened")
+            rect=_render_region(root,viewer)
+            # Wait briefly for the already-selected thumbnail's preview; no other input.
+            for _ in range(4):
+                guard();foreground_uncovered(viewer,[rect])
+                with ImageGrab.grab(bbox=rect,all_screens=True) as frame:
+                    crop=visible_preview_crop(frame,thumbnail)
+                    if crop is not None:
+                        with crop:return encode_crop(crop)
+                time.sleep(.20)
+            raise UnavailablePhoto("Preview does not match selected thumbnail")
+        finally:
+            if viewer is None:
+                candidate=desk.foreground_window()
+                if candidate!=chat_hwnd and _viewer_identity(candidate,chat_exe,title) is not None:
+                    viewer=candidate
+            if viewer is not None:
+                cleanup_guard()
+                if desk.foreground_window()!=viewer or _viewer_identity(viewer,chat_exe,title) is None:
+                    raise ValueError("Preview identity changed; no close attempted")
+                win32gui.PostMessage(viewer,win32con.WM_CLOSE,0,0)
+                for _ in range(20):
+                    if not win32gui.IsWindow(viewer) or not win32gui.IsWindowVisible(viewer):break
+                    time.sleep(.10)
+                if (win32gui.IsWindow(viewer) and win32gui.IsWindowVisible(viewer)) or desk.foreground_window()!=chat_hwnd:
+                    raise ValueError("Could not verify return to the original chat")

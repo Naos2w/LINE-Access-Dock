@@ -256,3 +256,79 @@ class Photos(unittest.TestCase):
         pos[0]+=1
         with self.assertRaises(ValueError):
             p.session_batch(session,state,lambda *_:None,wheel,lambda:None,lambda:None,lambda:True,lambda:True)
+
+import unittest
+from PIL import Image, ImageDraw, ImageOps
+from photo_reader import detect_tiles, detect_layout, AlbumCoverage, preview_matches_thumbnail
+
+def pattern(w,h,seed):
+    im=Image.new("RGB",(w,h),(100+seed,130,180))
+    d=ImageDraw.Draw(im)
+    for y in range(0,h,9):
+        d.rectangle((0,y,w-1,min(y+4,h-1)),fill=(90+(y+seed)%130,90+seed,190-y%70))
+    d.ellipse((w//4,h//5,w*3//4,h*4//5),fill=(190,130+seed,70))
+    return im
+
+class TileTests(unittest.TestCase):
+    def test_single(self):
+        row=Image.new("RGB",(384,275),(43,43,43))
+        row.paste(pattern(260,194,10),(58,30))
+        self.assertEqual(detect_tiles(row),((61,33,315,221),))
+
+    def test_uniform_album(self):
+        row=Image.new("RGB",(384,508),(43,43,43))
+        for y in range(4):
+            for x in range(2):
+                row.paste(pattern(109,109,x+y*2),(58+x*110,28+y*110))
+        tiles=detect_tiles(row)
+        self.assertEqual(len(tiles),8)
+        for l,t,r,b in tiles:
+            self.assertTrue(58<l<r<278 and 28<t<b<468)
+        self.assertEqual(detect_tiles(row.crop((0,0,384,435))),())
+
+    def test_partial_album_coverage(self):
+        row=Image.new("RGB",(384,508),(43,43,43))
+        for y in range(4):
+            for x in range(2):
+                row.paste(pattern(109,109,x+y*2),(58+x*110,28+y*110))
+        cov=AlbumCoverage()
+        for top,bottom in ((190,508),(0,380)):
+            layout=detect_layout(row.crop((0,top,384,bottom)),top>0,bottom<508)
+            self.assertTrue(layout)
+            ids=cov.observe("row",layout,0,top)
+            self.assertTrue(ids)
+            for idx in ids:cov.mark_read("row",idx)
+        self.assertEqual(cov.counts(),{"photo_messages":1,"tiles_detected":8,"tiles_read":8,"incomplete_messages":0})
+        cov.rows["row"]["read"].remove(0)
+        self.assertEqual(cov.counts()["incomplete_messages"],1)
+
+    def test_no_photo_no_guess(self):
+        row=Image.new("RGB",(384,275),(43,43,43))
+        d=ImageDraw.Draw(row)
+        d.rectangle((12,12,50,55),fill=(200,130,70))
+        d.rectangle((58,10,99,19),fill=(230,230,230))
+        self.assertEqual(detect_tiles(row),())
+
+    def test_viewer_path_is_scoped_to_line_installation(self):
+        from pathlib import PureWindowsPath
+        from photo_reader import is_line_viewer_path
+        chat=PureWindowsPath(r"C:\\Example\\LINE\\bin\\current\\LINE.exe")
+        player=PureWindowsPath(r"C:\\Example\\LINE\\Data\\plugin\\LineMediaPlayer\\1.2.0.671\\LineMediaPlayer.exe")
+        self.assertTrue(is_line_viewer_path(player,chat))
+        self.assertFalse(is_line_viewer_path(PureWindowsPath(r"C:\\Other\\LineMediaPlayer.exe"),chat))
+        self.assertFalse(is_line_viewer_path(PureWindowsPath(r"C:\\Example\\LINE\\Data\\plugin\\Other\\1.2.3.4\\LineMediaPlayer.exe"),chat))
+
+    def test_preview_matches_only_corresponding_thumbnail(self):
+        photo=pattern(220,290,15)
+        thumb=ImageOps.fit(photo,(109,109))
+        self.assertTrue(preview_matches_thumbnail(thumb,photo))
+        unrelated=Image.new("RGB",(220,290),(230,20,15))
+        self.assertFalse(preview_matches_thumbnail(thumb,unrelated))
+        from photo_reader import visible_preview_crop
+        frame=Image.new("RGB",(400,400),(0,0,0))
+        frame.paste(photo,(90,55))
+        cropped=visible_preview_crop(frame,thumb)
+        self.assertIsNotNone(cropped)
+        self.assertEqual(cropped.size,photo.size)
+        cropped.close()
+        self.assertIsNone(visible_preview_crop(frame,pattern(109,109,70)))

@@ -122,10 +122,17 @@ class ReadOnlyMcpTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue((await session.call_tool("read_photos",{"chat_name":"TEST_PHOTO","indices":[1],"confirm_content":True})).is_error)
                 self.assertTrue((await session.call_tool("search_photo_batches",{**common,"action":"continue","session_id":"wrong"})).is_error)
                 self.assertTrue((await session.call_tool("search_photo_batches",{**common,"action":"continue","session_id":meta["session_id"],"sender":"OTHER"})).is_error)
+                self.assertTrue((await session.call_tool("search_photo_batches",{**common,"action":"continue","session_id":meta["session_id"],"confirm_preview":True})).is_error)
                 result=await session.call_tool("search_photo_batches",{**common,"action":"continue","session_id":meta["session_id"]})
                 self.assertFalse(result.is_error)
                 self.assertEqual(json.loads(result.content[0].text)["phase"],"done")
                 self.assertEqual(len([x for x in result.content if isinstance(x,ImageContent)]),1)
+                self.assertTrue((await session.call_tool("search_photo_batches",{**common,"start_date":"2026-01-01","end_date":"2026-01-02","confirm_preview":True})).is_error)
+                preview=await session.call_tool("search_photo_batches",{**common,"start_date":"2026-01-01","end_date":"2026-01-02","sender":"TEST_SENDER","confirm_preview":True})
+                self.assertFalse(preview.is_error)
+                preview_id=json.loads(preview.content[0].text)["session_id"]
+                self.assertTrue((await session.call_tool("search_photo_batches",{**common,"action":"continue","session_id":preview_id})).is_error)
+                self.assertFalse((await session.call_tool("search_photo_batches",{**common,"action":"continue","session_id":preview_id,"confirm_preview":True})).is_error)
 
 if __name__ == "__main__":
     unittest.main()
