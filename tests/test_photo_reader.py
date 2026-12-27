@@ -447,6 +447,25 @@ class TileTests(unittest.TestCase):
         self.assertFalse(is_line_viewer_path(PureWindowsPath(r"C:\\Other\\LineMediaPlayer.exe"),chat))
         self.assertFalse(is_line_viewer_path(PureWindowsPath(r"C:\\Example\\LINE\\Data\\plugin\\Other\\1.2.3.4\\LineMediaPlayer.exe"),chat))
 
+    def test_wait_for_viewer_handles_transient_invalid_process(self):
+        import pywintypes
+        from unittest.mock import Mock
+        from pathlib import PureWindowsPath
+        chat=PureWindowsPath(r"C:\Example\LINE\bin\current\LINE.exe")
+        player=PureWindowsPath(r"C:\Example\LINE\Data\plugin\LineMediaPlayer\1.2.0.671\LineMediaPlayer.exe")
+        desk=Mock();desk.foreground_window.side_effect=[0,2,3]
+        root=object()
+        with patch("win32gui.IsWindow",return_value=True), patch("photo_reader._exe",side_effect=[pywintypes.error(87,"OpenProcess","invalid"),player]), patch("photo_reader._viewer_identity",return_value=root), patch("photo_reader.time.sleep"):
+            self.assertEqual(p.wait_for_line_viewer(desk,1,chat,"TEST",lambda:None),(3,root))
+
+    def test_wait_for_viewer_rejects_unrelated_foreground(self):
+        from unittest.mock import Mock
+        from pathlib import PureWindowsPath
+        desk=Mock();desk.foreground_window.return_value=2
+        with patch("win32gui.IsWindow",return_value=True), patch("photo_reader._exe",return_value=PureWindowsPath(r"C:\Other\Other.exe")):
+            with self.assertRaisesRegex(ValueError,"Unexpected foreground"):
+                p.wait_for_line_viewer(desk,1,PureWindowsPath(r"C:\Example\LINE\LINE.exe"),"TEST",lambda:None)
+
     def test_preview_matches_only_corresponding_thumbnail(self):
         photo=pattern(220,290,15)
         thumb=ImageOps.fit(photo,(109,109))

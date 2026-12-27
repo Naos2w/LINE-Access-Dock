@@ -1453,7 +1453,7 @@ def is_line_viewer_path(executable,chat_exe):
         and parts[4].casefold()=="linemediaplayer.exe")
 
 def _viewer_identity(hwnd,chat_exe,title):
-    import win32gui,uiautomation as auto
+    import win32gui,uiautomation as auto,pywintypes
     if not hwnd or not win32gui.IsWindowVisible(hwnd) or win32gui.GetWindowText(hwnd)!=title:
         return None
     try:
@@ -1461,8 +1461,31 @@ def _viewer_identity(hwnd,chat_exe,title):
         if not is_line_viewer_path(executable,chat_exe):return None
         root=auto.ControlFromHandle(hwnd)
         return root if root.ClassName=="MediaViewerWindow" else None
-    except (OSError,RuntimeError):
+    except (OSError,RuntimeError,pywintypes.error):
         return None
+
+def wait_for_line_viewer(desk,chat_hwnd,chat_exe,title,guard,timeout=3.0):
+    """Wait for Qt focus transitions without acting on an unidentified HWND."""
+    import win32gui,pywintypes
+    deadline=time.monotonic()+timeout
+    while time.monotonic()<deadline:
+        guard();hwnd=desk.foreground_window()
+        if hwnd and hwnd!=chat_hwnd and win32gui.IsWindow(hwnd):
+            try:
+                executable=_exe(hwnd)
+            except pywintypes.error as exc:
+                # GetForegroundWindow/GetWindowThreadProcessId can race the
+                # destruction of Qt's temporary window. No click/capture/close
+                # until a subsequently valid identity is verified.
+                if exc.winerror!=87 and win32gui.IsWindow(hwnd) and desk.foreground_window()==hwnd:
+                    raise
+            else:
+                if executable!=chat_exe and not is_line_viewer_path(executable,chat_exe):
+                    raise ValueError("Unexpected foreground window")
+                root=_viewer_identity(hwnd,chat_exe,title)
+                if root is not None:return hwnd,root
+        time.sleep(.10)
+    return None,None
 
 def _render_region(root,hwnd):
     queue=[(root,0)];found=[]
@@ -1558,20 +1581,7 @@ def capture_preview(chat_hwnd,title,tile,guard,cleanup_guard,verify_tile=lambda:
         l,t,r,b=tile
         try:
             LivePoster().click(chat_hwnd,(l+r)//2,(t+b)//2)
-            deadline=time.monotonic()+3.0
-            root=None
-            while time.monotonic()<deadline:
-                guard();hwnd=desk.foreground_window()
-                if hwnd!=chat_hwnd:
-                    # Qt may focus the signed media-player process before its
-                    # title and UI Automation tree are initialized.
-                    foreground_exe=_exe(hwnd)
-                    if foreground_exe!=chat_exe and not is_line_viewer_path(foreground_exe,chat_exe):
-                        raise ValueError("Unexpected foreground window")
-                    root=_viewer_identity(hwnd,chat_exe,title)
-                    if root is not None:
-                        viewer=hwnd;break
-                time.sleep(.10)
+            viewer,root=wait_for_line_viewer(desk,chat_hwnd,chat_exe,title,guard)
             if viewer is None:raise UnavailablePhoto("Photo preview not opened")
             rect=_render_region(root,viewer)
             # Wait briefly for the already-selected thumbnail's preview; no other input.
@@ -1592,15 +1602,18 @@ def capture_preview(chat_hwnd,title,tile,guard,cleanup_guard,verify_tile=lambda:
         finally:
             if viewer is None:
                 candidate=desk.foreground_window()
-                if candidate!=chat_hwnd and _viewer_identity(candidate,chat_exe,title) is not None:
-                    viewer=candidate
+                if candidate!=chat_hwnd:
+                    # A late-opening viewer can appear just after the initial
+                    # timeout. Recheck identity only; never force focus.
+                    viewer,_=wait_for_line_viewer(desk,chat_hwnd,chat_exe,title,cleanup_guard,.8)
             if viewer is not None:
                 cleanup_guard()
                 if desk.foreground_window()!=viewer or _viewer_identity(viewer,chat_exe,title) is None:
                     raise ValueError("Preview identity changed; no close attempted")
                 win32gui.PostMessage(viewer,win32con.WM_CLOSE,0,0)
-                for _ in range(20):
-                    if not win32gui.IsWindow(viewer) or not win32gui.IsWindowVisible(viewer):break
+                for _ in range(25):
+                    cleanup_guard()
+                    if (not win32gui.IsWindow(viewer) or not win32gui.IsWindowVisible(viewer)) and desk.foreground_window()==chat_hwnd:break
                     time.sleep(.10)
                 if (win32gui.IsWindow(viewer) and win32gui.IsWindowVisible(viewer)) or desk.foreground_window()!=chat_hwnd:
                     raise ValueError("Could not verify return to the original chat")
