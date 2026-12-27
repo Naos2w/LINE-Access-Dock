@@ -185,3 +185,74 @@ class Photos(unittest.TestCase):
         self.assertEqual(pos[0],0)
         self.assertGreater(max(calls),1)
         self.assertLessEqual(meta["wheel_notches"],32)
+
+    def test_date_and_sender_filter_exact_and_unknown(self):
+        from datetime import date
+        q=p.PhotoQuery.create("2026-12-22","2026-12-23","TEST_SENDER",today=date(2026,12,27))
+        nodes=[Node("2026年12月21日",rect=(0,0,100,10)),
+            Node("TEST_SENDER, Photos, 2:00 PM",rect=(0,10,100,70)),
+            Node("2026年12月22日",rect=(0,70,100,80)),
+            Node("TEST_SENDER, Photos, 2:10 PM",rect=(0,80,100,140)),
+            Node("OTHER, Photos, 2:10 PM",rect=(0,140,100,200)),
+            Node("Photos, 2:10 PM",rect=(0,200,100,260)),
+            Node("2026年12月24日",rect=(0,260,100,270)),
+            Node("TEST_SENDER, Photos, 2:10 PM",rect=(0,270,100,330))]
+        lst=Node(children=nodes,rect=(0,0,200,400))
+        rects,_,_,details=p.filtered_photo_rows(lst,(0,0,200,400),q)
+        self.assertEqual(rects,[(0,80,100,140)])
+        self.assertEqual(details[0],(((0,80,100,140),"2026-12-22","TEST_SENDER"),))
+        self.assertTrue(details[1]);self.assertEqual(details[3],1)
+        self.assertEqual(p.separator_date("12月22日",q.today),(True,None))
+        self.assertEqual(p.separator_date("今天",q.today),(True,date(2026,12,27)))
+        self.assertRaises(ValueError,p.PhotoQuery.create,"2026-12-24","2026-12-22")
+        self.assertEqual(p.photo_sender("TEST_SENDER, 照片, 下午 2:10"),("TEST_SENDER",True))
+
+    def test_photo_session_batches_and_dedup_restore_only_after_completion(self):
+        from datetime import date
+        q=p.PhotoQuery.create("2026-12-22","2026-12-23",today=date(2026,12,27))
+        session=p.PhotoSearchSession("fixture",True,q,lambda:None)
+        pos=[0];calls=[];data=[]
+        for color in ("red","blue"):
+            img=Image.new("RGB",(100,100),color)
+            ImageDraw.Draw(img).rectangle((1,1,40,40),fill="white")
+            data.append(p.encode_crop(img))
+        rect=(5,10,100,100)
+        def state():
+            matches=((rect,"2026-12-22","fixture"),) if pos[0]<3 else ()
+            return (1,2,(0,0,200,400),[x[0] for x in matches],(0,0,200,400),
+                ((b"anchor",(0,pos[0]*91,50,pos[0]*91+20)),),None,(matches,pos[0]>=3,pos[0]==0,0,0,False))
+        def wheel(st,direction):
+            self.assertEqual(st,state());calls.append(direction);pos[0]+=direction
+        def grab(st,r):return data[0 if pos[0]<2 else 1]
+        def run(cancel=False):
+            return p.session_batch(session,state,grab,wheel,lambda:None,lambda:None,
+                lambda:True,lambda:True,1,cancel)
+        m,images=run()
+        self.assertEqual(len(images),1);self.assertEqual(m["phase"],"searching")
+        self.assertIsNone(m["position_restored"]);self.assertEqual(calls,[])
+        m,images=run()
+        self.assertEqual(len(images),1);self.assertEqual(pos[0],2)
+        self.assertEqual(m["duplicates_skipped"],1);self.assertIsNone(m["position_restored"])
+        self.assertTrue(all(v>0 for v in calls))
+        m,images=run()
+        self.assertEqual(m["phase"],"done");self.assertTrue(m["position_restored"])
+        self.assertEqual(pos[0],0);self.assertEqual(m["total_unique"],2)
+        self.assertTrue(m["date_boundary_reached"])
+
+    def test_session_cancel_and_changed_position(self):
+        from datetime import date
+        q=p.PhotoQuery.create("2026-12-22","2026-12-22",today=date(2026,12,27))
+        session=p.PhotoSearchSession("fixture",True,q,lambda:None)
+        pos=[0];calls=[]
+        def state():return (1,2,(0,0,200,400),[],(0,0,200,400),((b"a",(0,pos[0]*91,30,pos[0]*91+20)),),None,((),False,pos[0]==0,0,0,False))
+        def wheel(st,d):
+            calls.append(d);pos[0]+=d
+        m,_=p.session_batch(session,state,lambda *_:None,wheel,lambda:None,lambda:None,lambda:True,lambda:pos[0]<2)
+        self.assertEqual(pos[0],2);self.assertEqual(m["phase"],"searching")
+        m,_=p.session_batch(session,state,lambda *_:None,wheel,lambda:None,lambda:None,lambda:True,lambda:True,cancel=True)
+        self.assertEqual(m["reason"],"cancelled");self.assertTrue(m["position_restored"]);self.assertEqual(pos[0],0)
+        session=p.PhotoSearchSession("fixture",True,q,lambda:None)
+        p.session_batch(session,state,lambda *_:None,wheel,lambda:None,lambda:None,lambda:True,lambda:pos[0]<2)
+        pos[0]+=1
+        with self.assertRaises(ValueError):
+            p.session_batch(session,state,lambda *_:None,wheel,lambda:None,lambda:None,lambda:True,lambda:True)

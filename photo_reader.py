@@ -120,7 +120,7 @@ def foreground_uncovered(hwnd, rects):
             if desktop.root_at(x,y)!=hwnd:
                 raise ValueError("Photo area is obscured")
 
-def snapshot(name, group, include_scroll=False):
+def snapshot(name, group, include_scroll=False, query=None):
     from accessible_line.line_ui import LineUi, live_windows
     from accessible_line.winapi import line_top_windows
     from accessible_line.line_ui import LiveDesktop
@@ -137,7 +137,11 @@ def snapshot(name, group, include_scroll=False):
         raise ValueError("Window exceeds capture size limit")
     from accessible_line.line_ui import _message_list
     lst=_message_list(p)
-    rects,anchors,nearby=photo_rows(lst,client,include_scroll)
+    if query is None:
+        rects,anchors,nearby=photo_rows(lst,client,include_scroll)
+        details=None
+    else:
+        rects,anchors,nearby,details=filtered_photo_rows(lst,client,query)
     foreground_uncovered(hwnd,rects)
     basic=(hwnd,known.pid,client,rects)
     if not include_scroll:
@@ -149,7 +153,8 @@ def snapshot(name, group, include_scroll=False):
     foreground_uncovered(hwnd,[(x,y,x+1,y+1)])
     if not anchors:
         raise ValueError("Cannot verify viewport position")
-    return basic+(bounds,anchors,nearby)
+    result=basic+(bounds,anchors,nearby)
+    return result if details is None else result+(details,)
 
 
 def crop_client(img,client,rect):
@@ -492,3 +497,341 @@ def scan(name,group,max_photos,max_scrolls,check):
     finally:
         cancelled.set()
         worker.close()
+
+
+# v0.3.0: strictly scoped, in-memory multi-batch photo search.
+from dataclasses import dataclass,field
+from datetime import date,timedelta,datetime
+import re
+import secrets
+
+MAX_SESSION_ROUNDS=64
+MAX_SESSION_PHOTOS=100
+SESSION_IDLE_SECONDS=300
+
+def separator_date(raw,today):
+    """Do not infer a year for ambiguous yearless date separators."""
+    from accessible_line.parsing import DATE_RE
+    raw=raw.strip()
+    if not DATE_RE.fullmatch(raw):
+        return False,None
+    if raw in ("Today","今天"):
+        return True,today
+    if raw in ("Yesterday","昨天","昨日"):
+        return True,today-timedelta(days=1)
+    m=re.match(r"^(\d{4})[年/.-](\d{1,2})[月/.-](\d{1,2})",raw)
+    if m:
+        try:return True,date(*map(int,m.groups()))
+        except ValueError:return True,None
+    for fmt in ("%B %d, %Y","%b %d, %Y","%a, %B %d, %Y","%A, %B %d, %Y"):
+        try:return True,datetime.strptime(raw,fmt).date()
+        except ValueError:pass
+    return True,None
+
+def photo_sender(raw):
+    from accessible_line.parsing import media_kind
+    if media_kind(raw)!="photo":
+        return None,False
+    match=re.fullmatch(r"(?:(?P<sender>.+), )?(?:Photos|照片)(?:, .+)?",raw)
+    if not match:
+        return None,False
+    return match.group("sender"),True
+
+@dataclass(frozen=True)
+class PhotoQuery:
+    start: date
+    end: date
+    sender: str | None
+    today: date
+    @classmethod
+    def create(cls,start,end,sender=None,today=None):
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}",start) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}",end):
+            raise ValueError("Use YYYY-MM-DD dates")
+        a,b=date.fromisoformat(start),date.fromisoformat(end)
+        today=today or date.today()
+        if a>b or b>today or (b-a).days>366:
+            raise ValueError("Invalid or overlong date range")
+        if sender is not None and (not sender.strip() or len(sender)>150):
+            raise ValueError("Invalid exact sender")
+        return cls(a,b,sender,today)
+
+def filtered_photo_rows(lst,client,query):
+    """Attach only verified date/sender context to eligible photo rows.
+
+    All names remain temporary in the UIA worker. Only matching photo metadata
+    and hashed visible anchors enter the session state; no message text escapes.
+    """
+    bounds=tuple(lst.rect())
+    visible=[]; anchors=[]; nearest=None; current=None; previous=None
+    dates=[]; unresolved=False; unavailable=0; unknown=0; last_bottom=None
+    last_top=None
+    for node in lst.children():
+        if node.control_type not in ("Text","Image"):
+            continue
+        rect=tuple(node.rect())
+        name=node.name.strip()
+        if last_top is not None and rect[1]<last_top-2:
+            raise ValueError("Message order not verified")
+        last_top=rect[1]; last_bottom=rect[3]
+        shown=overlaps(bounds,rect)
+        if shown:
+            anchors.append((hashlib.sha256(name.encode("utf-8")).digest(),rect))
+        is_date,parsed=separator_date(name,query.today)
+        if is_date:
+            if parsed is not None and previous is not None and parsed<previous:
+                raise ValueError("Chronological order not verified")
+            current=parsed
+            if parsed is not None:previous=parsed
+            else:unresolved=True
+            if shown and current is not None:dates.append(current)
+            continue
+        if shown:
+            if current is not None:dates.append(current)
+            else:unresolved=True
+        sender,is_photo=photo_sender(name)
+        if not is_photo:continue
+        if current is None or (query.sender is not None and sender is None):
+            if shown:unknown+=1
+            continue
+        if not query.start<=current<=query.end or (query.sender is not None and sender!=query.sender):
+            continue
+        l,t,r,b=rect
+        if shown and (b-t>bounds[3]-bounds[1] or r-l>bounds[2]-bounds[0]):
+            unavailable+=1
+        if t<bounds[1] and 48<=b-t<=bounds[3]-bounds[1]:
+            dist=bounds[1]-t
+            if dist<=max(600,bounds[3]-bounds[1]):
+                nearest=dist if nearest is None else min(nearest,dist)
+        if not contains(bounds,rect) or not contains(client,rect):
+            continue
+        if not (48<=r-l<=MAX_SIDE*2 and 48<=b-t<=MAX_SIDE*2 and (r-l)*(b-t)<=MAX_PIXELS):
+            unavailable+=1
+            continue
+        if any(overlaps(rect,old[0]) for old in visible):
+            raise ValueError("Ambiguous photo rows")
+        visible.append((rect,current.isoformat(),sender))
+    visible.sort(key=lambda x:(x[0][1],x[0][0]))
+    # Reaching a strictly older verified row is sufficient only with chronological dates.
+    crossed=bool(dates and min(dates)<query.start)
+    latest=last_bottom is not None and last_bottom<=bounds[3]+2
+    details=(tuple(visible),crossed,latest,unknown,unavailable,unresolved)
+    return [x[0] for x in visible],tuple(anchors),nearest,details
+
+def image_fingerprint(encoded):
+    """Exact crop digest plus compact non-image perceptual descriptors."""
+    from PIL import Image
+    raw=base64.b64decode(encoded,validate=True)
+    exact=hashlib.sha256(raw).digest()
+    with Image.open(io.BytesIO(raw)) as im:
+        rgb=im.convert("RGB");w,h=rgb.size
+        center=rgb.crop((int(w*.18),int(h*.12),int(w*.86),int(h*.78)))
+        if min(center.size)<8:return exact,None
+        gray=center.convert("L").resize((9,8),Image.Resampling.LANCZOS)
+        px=gray.get_flattened_data() if hasattr(gray,"get_flattened_data") else list(gray.getdata())
+        dhash=sum(1<<(y*8+x) for y in range(8) for x in range(8) if px[y*9+x]>px[y*9+x+1])
+        hist=center.resize((32,32)).histogram()
+        bins=tuple(sum(hist[i:i+32]) for i in range(0,len(hist),32))
+        ratio=round(center.width/center.height,2)
+    return exact,(ratio,dhash,bins)
+
+def possible_same_photo(a,b):
+    if a[0]==b[0]:return True
+    if a[1] is None or b[1] is None:return False
+    ar,ah,av=a[1];br,bh,bv=b[1]
+    return (abs(ar-br)<=0.03*max(ar,br) and (ah^bh).bit_count()<=3
+            and sum(abs(x-y) for x,y in zip(av,bv))<=120)
+
+@dataclass
+class PhotoSearchSession:
+    name: str
+    group: bool
+    query: PhotoQuery
+    check: object
+    token: str=field(default_factory=lambda:secrets.token_urlsafe(24))
+    initial: object=None
+    current: object=None
+    input_tick: int | None=None
+    history: list=field(default_factory=list)
+    seen: list=field(default_factory=list)
+    processed: set=field(default_factory=set)
+    delta: int | None=None
+    rounds: int=0
+    no_progress: int=0
+    notches: int=0
+    count: int=0
+    duplicates: int=0
+    possible_duplicates: int=0
+    unavailable: int=0
+    unknown: int=0
+    reported_pages: set=field(default_factory=set)
+    phase: str="searching"
+    reason: str="batch_limit"
+    restored: bool | None=None
+    latest: bool=False
+    uncertain: bool=False
+    touched: float=field(default_factory=time.monotonic)
+
+def session_identity(st):
+    return st[:3]+(st[4],)
+
+def session_position(a,b):
+    return a==b or (session_identity(a)==session_identity(b) and viewport_offset(a,b) in (-2,-1,0,1,2))
+
+def session_batch(session,snapshot_fn,grab,wheel,guard,settle,active,search_active,batch_size=3,cancel=False):
+    """A bounded batch. Search state spans calls, with no UI work between calls."""
+    guard()
+    now=snapshot_fn()
+    guard()
+    if session.initial is None:
+        session.initial=session.current=now
+        session.latest=now[7][2]
+    elif session_identity(now)!=session_identity(session.initial) or not session_position(session.current,now):
+        raise ValueError("Viewport changed between batches")
+    session.current=now
+    def stable():
+        guard()
+        out=snapshot_fn()
+        guard()
+        if session_identity(out)!=session_identity(session.initial):
+            raise ValueError("Target window changed")
+        return out
+    images=[]; meta=[]
+    if cancel:
+        session.phase="restoring";session.reason="cancelled"
+    batch_rounds=0
+    while session.phase=="searching" and search_active():
+        st=session.current
+        matches,crossed,_,unknown,unavailable,unresolved=st[7]
+        page_key=hashlib.sha256(repr(st[5]).encode()).digest()
+        if page_key not in session.reported_pages:
+            session.reported_pages.add(page_key)
+            session.unknown+=unknown;session.unavailable+=unavailable
+            session.uncertain|=unresolved
+        for rect,day,sender in reversed(matches):
+            if len(images)>=batch_size or not search_active():break
+            key=(rect,day,sender)
+            if key in session.processed:continue
+            guard()
+            try:data=grab(st,rect)
+            except UnavailablePhoto:data=None
+            if stable()!=st:raise ValueError("Photo layout changed")
+            session.processed.add(key)
+            if data is None:
+                session.unavailable+=1;continue
+            fp=image_fingerprint(data)
+            if any(fp[0]==old[0] for old in session.seen):
+                session.duplicates+=1;continue
+            similar=next((i+1 for i,old in enumerate(session.seen) if possible_same_photo(fp,old)),None)
+            if similar is not None:session.possible_duplicates+=1
+            session.seen.append(fp);session.count+=1
+            images.append(data);meta.append({"date":day,"sender":sender,"photo_number":session.count,
+                "possible_duplicate_of":similar})
+            if session.count>=MAX_SESSION_PHOTOS:
+                session.phase="restoring";session.reason="session_photo_limit";break
+        if session.phase!="searching":break
+        if len(images)>=batch_size or not search_active():break
+        if crossed:
+            session.phase="restoring";session.reason="date_range_crossed";break
+        if session.rounds>=MAX_SESSION_ROUNDS:
+            session.phase="restoring";session.reason="session_scroll_limit";break
+        if batch_rounds>=8:break
+        stride=1
+        if session.delta:
+            height=st[4][3]-st[4][1]
+            stride=min(4,max(1,int((height-80)/session.delta)))
+            if st[6] is not None:stride=min(stride,max(1,int(st[6]/session.delta)-1))
+        guard()
+        wheel(st,stride)
+        session.history.append(stride);session.rounds+=1;session.notches+=stride;batch_rounds+=1
+        settle()
+        after=stable()
+        session.current=after
+        if after[5]==st[5] and after[3]==st[3]:
+            session.history.pop()
+            session.no_progress+=1
+            if session.no_progress>=2:
+                session.phase="restoring";session.reason="no_viewport_change";break
+            # One more attempt permits LINE to load an older page asynchronously.
+            continue
+        session.no_progress=0
+        d=viewport_offset(st,after)
+        if stride==1 and d is not None and d>0:session.delta=d
+        session.processed.clear()
+    # Only once searching has finished or the caller explicitly cancels.
+    if session.phase=="restoring":
+        while active():
+            st=session.current
+            if session_position(session.initial,st):
+                session.restored=True;session.phase="done";break
+            if not session.history:
+                session.restored=False;session.phase="done";break
+            stride=session.history[-1]
+            guard();wheel(st,-stride);settle()
+            session.current=stable()
+            session.history.pop()
+    guard()
+    session.touched=time.monotonic()
+    complete=(session.phase=="done" and session.reason=="date_range_crossed" and session.latest
+              and session.unknown==0 and session.unavailable==0 and not session.uncertain)
+    reason=session.reason if session.phase!="searching" else ("photo_batch_limit" if len(images)>=batch_size else "search_time_or_round_limit")
+    return {"session_id":session.token,"phase":session.phase,"reason":reason,
+        "count":len(images),"total_unique":session.count,"duplicates_skipped":session.duplicates,"possible_duplicates":session.possible_duplicates,
+        "unavailable_candidates":session.unavailable,"unknown_metadata_candidates":session.unknown,
+        "rounds":session.rounds,"wheel_notches":session.notches,"position_restored":session.restored,
+        "complete_verified":complete,"date_boundary_reached":session.reason=="date_range_crossed","started_at_latest":session.latest,
+        "photos":meta,"order":"newer_to_older","more":session.phase!="done"},images
+
+def run_photo_batch(session,batch_size=3,cancel=False):
+    from accessible_line.worker import UiaWorker
+    from accessible_line.line_ui import InputGuard,LiveDesktop
+    from accessible_line.postinput import LivePoster
+    from accessible_line.winapi import line_top_windows
+    from PIL import ImageGrab
+    cancelled=threading.Event()
+    def perform():
+        import ctypes,win32gui
+        u=ctypes.windll.user32
+        u.SetThreadDpiAwarenessContext.argtypes=[ctypes.c_void_p]
+        u.SetThreadDpiAwarenessContext.restype=ctypes.c_void_p
+        prev=u.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+        if not prev:raise ValueError("DPI context unavailable")
+        try:
+            desktop=LiveDesktop();poster=LivePoster();idle=InputGuard(desktop,lambda:True)
+            if session.input_tick is not None and desktop.last_input()!=session.input_tick:
+                raise ValueError("User interacted between batches")
+            idle.begin(wait=2.5,always=True)
+            if session.input_tick is None:session.input_tick=desktop.last_input()
+            deadline=time.monotonic()+44; search_deadline=time.monotonic()+20; restore_deadline=time.monotonic()+39
+            def alive():return not cancelled.is_set() and time.monotonic()<deadline
+            def active():return alive() and time.monotonic()<restore_deadline
+            def guard():
+                if not alive():raise ValueError("Batch deadline")
+                session.check();idle.check_always()
+                if desktop.last_input()!=session.input_tick:raise ValueError("User input")
+            def state():
+                guard()
+                return snapshot(session.name,session.group,True,session.query)
+            def wheel(st,direction):
+                guard()
+                hwnd,pid,client,_,bounds,*_=st
+                if session.group:
+                    if (win32gui.GetWindowText(hwnd)!=session.name or window_bounds(hwnd)!=client or
+                        not any(w.hwnd==hwnd and w.pid==pid and w.visible and not w.iconic for w in line_top_windows())):
+                        raise ValueError("Target group changed")
+                elif state()!=st:raise ValueError("Target chat changed")
+                x=(bounds[0]+bounds[2])//2;y=(bounds[1]+bounds[3])//2
+                for _ in range(abs(direction)):
+                    guard();foreground_uncovered(hwnd,[(x,y,x+1,y+1)])
+                    poster.wheel(hwnd,x,y,1 if direction>0 else -1)
+            def grab(st,rect):
+                guard()
+                hwnd,_,client,*_=st
+                foreground_uncovered(hwnd,[rect])
+                with ImageGrab.grab(window=hwnd) as img:
+                    with crop_client(img,client,rect) as crop:return encode_crop(crop)
+            return session_batch(session,state,grab,wheel,guard,lambda:time.sleep(.45),active,
+                lambda:alive() and time.monotonic()<search_deadline,batch_size,cancel)
+        finally:u.SetThreadDpiAwarenessContext(ctypes.c_void_p(prev))
+    worker=UiaWorker()
+    try:return worker.call(perform,timeout=49)
+    finally:cancelled.set();worker.close()
