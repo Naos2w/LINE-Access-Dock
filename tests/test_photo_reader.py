@@ -463,3 +463,20 @@ class TileTests(unittest.TestCase):
         self.assertEqual(cropped.size,photo.size)
         cropped.close()
         self.assertIsNone(visible_preview_crop(frame,pattern(109,109,70)))
+
+    def test_preview_title_and_toolbar_do_not_distort_portrait_match(self):
+        from photo_reader import visible_preview_crop
+        photo=pattern(220,290,15)
+        thumb=ImageOps.fit(photo,(109,109))
+        frame=Image.new("RGB",(458,314),(0,0,0))
+        frame.paste(photo,(119,24))
+        d=ImageDraw.Draw(frame)
+        d.rectangle((0,0,457,23),fill=(35,49,69))
+        # Simulated native toolbar in the black side bars, not private data.
+        for x in (16,38,70,388,418,440):
+            d.rectangle((x,40,x+10,51),fill=(235,235,235))
+        cropped=visible_preview_crop(frame,thumb)
+        self.assertIsNotNone(cropped)
+        self.assertEqual(cropped.size,photo.size)
+        cropped.close()
+        self.assertIsNone(visible_preview_crop(frame,pattern(109,109,70)))

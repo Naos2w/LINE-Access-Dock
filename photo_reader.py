@@ -1488,9 +1488,33 @@ def visible_preview_crop(image,thumbnail):
     ys=[y for y in range(h) if lit([px[x,y] for x in range(w//3,2*w//3,3)])]
     xs=[x for x in range(w) if lit([px[x,y] for y in range(h//3,2*h//3,3)])]
     candidates=[]
+    # The native media render panel may include the dark title strip and
+    # floating toolbar. Identify the observed uniform, tinted title band
+    # before estimating letterboxing from middle rows (away from controls).
+    # A candidate still has to pass the original image comparison.
+    def content_strip(pixels,x,rows):
+        return bool(rows) and sum(max(pixels[x,y])>12 for y in rows)>=len(rows)*.30
+    tint=px[w//8,min(2,h-1)]
+    if 12<=max(tint)<=100 and max(tint)-min(tint)>=6:
+        top=0
+        columns=list(range(max(2,w//20),w//4,4))+list(range(3*w//4,w-w//20,4))
+        for y in range(min(h//6,48)):
+            if not columns or sum(max(abs(a-b) for a,b in zip(px[x,y],tint))<=12 for x in columns)<len(columns)*.80:break
+            top=y+1
+        if 8<=top<=min(h//6,48):
+            middle=range(max(top+8,h*3//10),h*55//100,3)
+            # Ignore the outer 2 pixels of the window frame and any icons
+            # above/below this strip. Only accept near-symmetric side bars.
+            seen=[x for x in range(2,w-2) if content_strip(px,x,middle)]
+            if seen:
+                l,r=min(seen),max(seen)+1
+                if abs(l-(w-r))<=max(8,w*.07) and min(r-l,h-top)>=96:
+                    candidates.append((l,top,r,h))
+            plain=(2,top,w-2,h)
+            if min(plain[2]-plain[0],plain[3]-plain[1])>=96 and plain not in candidates:candidates.append(plain)
     if xs and ys:
         box=(min(xs),min(ys),max(xs)+1,max(ys)+1)
-        if min(box[2]-box[0],box[3]-box[1])>=96:candidates.append(box)
+        if min(box[2]-box[0],box[3]-box[1])>=96 and box not in candidates:candidates.append(box)
     # The bright-content estimate can trim dark image edges. Preserve them
     # using a second, conservative near-black letterbox estimate.
     def content(samples):return sum(max(p)>8 for p in samples)>=len(samples)*.15
