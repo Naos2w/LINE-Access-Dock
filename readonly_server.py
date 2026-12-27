@@ -18,6 +18,61 @@ def require_no_photo_session():
     if PHOTO_SESSION is not None:
         raise ToolError("photo_search_active: continue or cancel the existing search first")
 
+# Only known, constant diagnostics may cross the MCP boundary. Never expose
+# arbitrary exception messages, tracebacks, window titles, file paths or content.
+_PHOTO_ABORT_CODES = {
+    "policy_changed": ("policy_changed", "Review local permission settings."),
+    "readonly_policy_invalid: local config must preserve read-only guards": ("policy_invalid", "Review local read-only policy."),
+    "photo_not_allowed: separately approve this chat in Dock": ("photo_not_allowed", "Review photo authorization in Dock."),
+    "Text permissions changed": ("policy_changed", "Review local permission settings."),
+    "User input": ("user_input", "Leave the desktop idle during the next search."),
+    "User interacted between batches": ("user_input", "Leave the desktop idle between batches."),
+    "Bring the already-open approved chat to the foreground": ("not_foreground", "Bring the approved chat to the foreground."),
+    "Foreground window is not the uniquely approved chat": ("chat_identity_unverified", "Check the approved chat is uniquely identified and foreground."),
+    "Unexpected foreground window": ("unexpected_foreground", "Check the foreground window."),
+    "Photo area is obscured": ("photo_obscured", "Ensure the approved chat is unobscured."),
+    "Close existing group preview before searching": ("preview_already_open", "Close the existing LINE photo preview."),
+    "Could not verify return to the original chat": ("preview_return_unverified", "Check that the original chat is visible."),
+    "Preview identity changed; no close attempted": ("preview_identity_changed", "Check the LINE preview and original chat."),
+    "Viewport changed between batches": ("viewport_changed", "Check the chat position before starting again."),
+    "Target window changed": ("window_changed", "Check the approved chat window."),
+    "Target group changed": ("window_changed", "Check the approved group window."),
+    "Target chat changed": ("window_changed", "Check the approved chat window."),
+    "Message order not verified": ("message_order_unverified", "Layout could not be verified."),
+    "Chronological order not verified": ("message_order_unverified", "Layout could not be verified."),
+    "Cannot verify viewport position": ("viewport_unverified", "Layout could not be verified."),
+    "DPI context unavailable": ("dpi_unavailable", "Capture environment could not be verified."),
+    "Batch deadline": ("batch_deadline", "Search reached the batch time limit."),
+}
+for _msg in ("Photo layout changed", "Preview tile layout changed", "Preview retry tile changed",
+             "Fallback tile layout changed", "Preview tile changed before click", "Chat changed before preview",
+             "Ambiguous stitched tile", "Ambiguous photo rows", "Ambiguous overlapping photo controls",
+             "Ambiguous media viewer tree", "Ambiguous media render area", "Invalid media render area",
+             "Invalid message list geometry", "Unexpected client capture geometry", "Window exceeds capture size limit"):
+    _PHOTO_ABORT_CODES[_msg] = ("layout_unverified", "Photo or window layout could not be verified.")
+
+def photo_abort_diagnostic(exc, phase):
+    """Return a bounded, redacted diagnostic; never authorize a retry here."""
+    phase = phase if phase in ("searching", "reading", "restoring", "done") else "unknown"
+    code, guidance = "unclassified_error", "The exact cause is unclassified; inspect the local adapter."
+    # A worker may wrap an exception. Inspect only bounded cause/context and
+    # compare complete, preapproved strings; never echo arbitrary error text.
+    current = exc
+    for _ in range(4):
+        if current is None:
+            break
+        if isinstance(current, (ValueError, ToolError)):
+            match = _PHOTO_ABORT_CODES.get(str(current))
+            if match:
+                code, guidance = match
+                break
+        if isinstance(current, TimeoutError):
+            code, guidance = "worker_timeout", "The worker timed out."
+            break
+        current = current.__cause__ or current.__context__
+    return (f"photo_search_aborted: reason={code}; phase={phase}; "
+            f"{guidance} Original position may not be restored; no further scrolling.")
+
 # Use upstream's existing ambiguity detection for all read-only lookups.
 # Do not modify the pinned dependency or allow the UI to open/switch chats.
 from accessible_line import sending
@@ -200,9 +255,9 @@ def search_photo_batches(chat_name: str, action: str = "start", session_id: str 
             if metadata["phase"]=="done":PHOTO_SESSION=None
             return [TextContent(type="text",text=json.dumps(metadata,ensure_ascii=False))]+[
                 ImageContent(type="image",data=data,mime_type="image/jpeg") for data in images]
-        except Exception:
+        except Exception as exc:
             PHOTO_SESSION=None
-            raise ToolError("photo_search_aborted: safety check failed; original position may not be restored; no further scrolling") from None
+            raise ToolError(photo_abort_diagnostic(exc, session.phase)) from None
 
 if __name__ == "__main__":
     mcp.run()

@@ -134,5 +134,49 @@ class ReadOnlyMcpTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue((await session.call_tool("search_photo_batches",{**common,"action":"continue","session_id":preview_id})).is_error)
                 self.assertFalse((await session.call_tool("search_photo_batches",{**common,"action":"continue","session_id":preview_id,"confirm_preview":True})).is_error)
 
+    async def test_photo_abort_reason_is_redacted_and_stops_session(self):
+        import hashlib, json
+        with tempfile.TemporaryDirectory() as folder:
+            temp = Path(folder)
+            for name in ("readonly_server.py", "photo_reader.py"):
+                shutil.copyfile(ROOT / name, temp / name)
+            cfg = json.loads((ROOT / "readonly-config.example.json").read_text(encoding="utf-8"))
+            cfg["chats"] = [{"name":"TEST_PHOTO","read":True,"send":False,"group":True}]
+            raw = json.dumps(cfg).encode()
+            (temp / "readonly-config.json").write_bytes(raw)
+            (temp / "photo-permissions.json").write_text(json.dumps({
+                "policy_sha256":hashlib.sha256(raw).hexdigest(),"chats":["TEST_PHOTO"]}))
+            fixture = temp / "fixture.py"
+            fixture.write_text(
+                "import readonly_server as r, photo_reader as p\n"
+                "def fake(session,batch_size,cancel=False):\n"
+                "    session.check()\n"
+                "    if session.query.sender == 'TEST_KNOWN':\n"
+                "        try: raise ValueError('User input')\n"
+                "        except ValueError as exc: raise RuntimeError('PRIVATE_MARKER') from exc\n"
+                "    if session.query.sender == 'TEST_UNKNOWN': raise ValueError('PRIVATE_MARKER')\n"
+                "    return {'phase':'done','count':0},[]\n"
+                "p.run_photo_batch=fake\n"
+                "r.mcp.run()\n", encoding="utf-8")
+            params = StdioServerParameters(command=sys.executable,args=[str(fixture)])
+            common = {"chat_name":"TEST_PHOTO","confirm_content":True,"confirm_scroll":True}
+            start = {**common,"start_date":"2026-01-01","end_date":"2026-01-02"}
+            async with stdio_client(params) as (read,write), ClientSession(read,write) as session:
+                await session.initialize()
+                for sender, expected in (("TEST_KNOWN","user_input"),("TEST_UNKNOWN","unclassified_error")):
+                    result = await session.call_tool("search_photo_batches",{**start,"sender":sender})
+                    self.assertTrue(result.is_error)
+                    message = " ".join(x.text for x in result.content if hasattr(x,"text"))
+                    self.assertIn("reason="+expected,message)
+                    self.assertIn("phase=searching",message)
+                    self.assertIn("no further scrolling",message)
+                    self.assertNotIn("PRIVATE_MARKER",message)
+                    denied = await session.call_tool("search_photo_batches",{**common,"action":"continue","session_id":"stale"})
+                    self.assertTrue(denied.is_error)
+                # A fresh, explicitly authorized start is a new session: no
+                # automatic retry occurred after either aborted session.
+                self.assertFalse((await session.call_tool("search_photo_batches",{**start,"sender":"TEST_NEW"})).is_error)
+
+
 if __name__ == "__main__":
     unittest.main()
