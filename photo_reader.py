@@ -122,7 +122,7 @@ def foreground_uncovered(hwnd, rects):
             if desktop.root_at(x,y)!=hwnd:
                 raise ValueError("Photo area is obscured")
 
-def snapshot(name, group, include_scroll=False, query=None):
+def snapshot(name, group, include_scroll=False, query=None, stitch=None, collect=False):
     from accessible_line.line_ui import LineUi, live_windows
     from accessible_line.winapi import line_top_windows
     from accessible_line.line_ui import LiveDesktop
@@ -150,7 +150,14 @@ def snapshot(name, group, include_scroll=False, query=None):
         observations=[]
         for key,full,clip,day,sender in details[6]:
             layout=None
-            if min(clip[2]-clip[0],clip[3]-clip[1])>=65:
+            if stitch is not None:
+                if collect:
+                    stitch.register(key,full)
+                    if stitch.needs_pixels(key) and min(clip[2]-clip[0],clip[3]-clip[1])>=8:
+                        with ImageGrab.grab(bbox=clip,all_screens=True) as crop:
+                            stitch.add(key,full,clip,crop)
+                layout=stitch.layout(key)
+            elif min(clip[2]-clip[0],clip[3]-clip[1])>=65:
                 with ImageGrab.grab(bbox=clip,all_screens=True) as crop:
                     layout=detect_layout(crop,clip[1]>full[1],clip[3]<full[3])
             observations.append((key,full,clip,day,sender,layout or None))
@@ -701,6 +708,7 @@ class PhotoSearchSession:
     latest: bool=False
     uncertain: bool=False
     coverage: object=None
+    stitch: object=None
     touched: float=field(default_factory=time.monotonic)
 
 def session_identity(st):
@@ -855,9 +863,12 @@ def run_photo_batch(session,batch_size=3,cancel=False):
                 if not alive():raise ValueError("Batch deadline")
                 session.check();idle.check_always()
                 if desktop.last_input()!=session.input_tick:raise ValueError("User input")
+            if session.query.preview and session.stitch is None:
+                session.stitch=RowStitch()
             def state():
                 guard()
-                return snapshot(session.name,session.group,True,session.query)
+                return snapshot(session.name,session.group,True,session.query,session.stitch,
+                    session.phase=="searching" and not cancel)
             def wheel(st,direction):
                 guard()
                 hwnd,pid,client,_,bounds,*_=st
@@ -878,16 +889,251 @@ def run_photo_batch(session,batch_size=3,cancel=False):
                     def cleanup_guard():
                         idle.check_always()
                         if desktop.last_input()!=session.input_tick:raise ValueError("User input")
-                    return capture_preview(hwnd,session.name,rect,guard,cleanup_guard,lambda:state()==st)
+                    verified=[]
+                    for key,full,clip,day,sender,layout in st[7][6]:
+                        if not layout:continue
+                        for i,(l,t,r,b) in enumerate(layout[0]):
+                            if (l+full[0],t+full[1],r+full[0],b+full[1])==rect and contains(clip,rect):
+                                verified.append((key,i))
+                    if len(verified)!=1:raise ValueError("Ambiguous stitched tile")
+                    key,i=verified[0]
+                    return capture_preview(hwnd,session.name,rect,guard,cleanup_guard,
+                        lambda:state()==st,lambda image:session.stitch.verify_tile(key,i,image))
                 foreground_uncovered(hwnd,[rect])
                 with ImageGrab.grab(window=hwnd) as img:
                     with crop_client(img,client,rect) as crop:return encode_crop(crop)
-            return session_batch(session,state,grab,wheel,guard,lambda:time.sleep(.45),active,
+            runner=stitched_session_batch if session.query.preview else session_batch
+            return runner(session,state,grab,wheel,guard,lambda:time.sleep(.45),active,
                 lambda:alive() and time.monotonic()<search_deadline,batch_size,cancel)
         finally:u.SetThreadDpiAwarenessContext(ctypes.c_void_p(prev))
     worker=UiaWorker()
     try:return worker.call(perform,timeout=49)
     finally:cancelled.set();worker.close()
+
+# Cross-viewport row stitching. All pixels are temporary and memory-only.
+class RowStitch:
+    """Assemble one verified UIA message at its own row-local coordinates.
+
+    An overlap must agree before new pixels join a partial row. The completed
+    canvas is discarded immediately after layout detection; subsequent passes
+    keep only geometry and success flags.
+    """
+    MAX_BYTES=16*1024*1024
+
+    def __init__(self):
+        self.rows={};self.bytes=0
+
+    def register(self,key,full):
+        w,h=full[2]-full[0],full[3]-full[1]
+        if key not in self.rows:
+            self.rows[key]={"size":(w,h),"canvas":None,"covered":bytearray(h) if 0<h<=1600 else bytearray(),
+                "layout":None,"read":set(),"attempts":{},"signatures":(),
+                "invalid":not (140<=w<=1600 and 80<=h<=1600)}
+        elif self.rows[key]["size"]!=(w,h):
+            self.reject(key)
+
+    def needs_pixels(self,key):
+        row=self.rows[key]
+        return not row["invalid"] and row["layout"] is None
+
+    def release(self,row):
+        canvas=row["canvas"]
+        if canvas is not None:
+            self.bytes-=canvas.width*canvas.height*3
+            canvas.close();row["canvas"]=None
+        row["covered"]=bytearray()
+
+    def reject(self,key):
+        row=self.rows[key];row["invalid"]=True;row["layout"]=None;row["signatures"]=()
+        self.release(row)
+
+    def add(self,key,full,clip,image):
+        from PIL import Image,ImageChops,ImageStat
+        row=self.rows[key]
+        if not self.needs_pixels(key):return
+        w,h=row["size"]
+        x,y=clip[0]-full[0],clip[1]-full[1]
+        cw,ch=clip[2]-clip[0],clip[3]-clip[1]
+        if x!=0 or cw!=w or y<0 or y+ch>h or image.size!=(cw,ch):
+            self.reject(key);return
+        canvas=row["canvas"];covered=row["covered"]
+        if canvas is None:
+            size=w*h*3
+            if self.bytes+size>self.MAX_BYTES:
+                self.reject(key);return
+            canvas=Image.new("RGB",(w,h));row["canvas"]=canvas;self.bytes+=size
+        with image.convert("RGB") as rgb:
+            overlap=[j for j in range(y,y+ch) if covered[j]]
+            if any(covered) and not all(covered[y:y+ch]) and len(overlap)<6:
+                # A gap means the next viewport must overlap an existing strip.
+                # Do not assemble disconnected fragments with an uncertain identity.
+                return
+            for a,b in _runs(overlap):
+                if b-a<6:continue
+                region=(int(w*.15),a,int(w*.90),b)
+                with canvas.crop(region) as previous, rgb.crop((region[0],a-y,region[2],b-y)) as incoming:
+                    diff=ImageChops.difference(previous,incoming)
+                    if sum(ImageStat.Stat(diff).mean)/3>12:
+                        self.reject(key);return
+            for a,b in _runs([j for j in range(y,y+ch) if not covered[j]]):
+                with rgb.crop((0,a-y,w,b-y)) as stripe:canvas.paste(stripe,(0,a))
+                covered[a:b]=b"\x01"*(b-a)
+        if all(covered):
+            layout=detect_layout(canvas)
+            if not layout:self.reject(key);return
+            row["layout"]=layout
+            signatures=[]
+            for box in layout[0]:
+                with canvas.crop(box) as tile:signatures.append(self.signature(tile))
+            row["signatures"]=tuple(signatures);self.release(row)
+
+    def layout(self,key):
+        row=self.rows.get(key)
+        return row["layout"] if row and not row["invalid"] else None
+
+    def finish(self):
+        for key,row in self.rows.items():
+            if not row["layout"]:self.reject(key)
+
+    @staticmethod
+    def signature(image):
+        from PIL import Image
+        with image.convert("RGB").resize((8,8),Image.Resampling.BILINEAR) as thumb:
+            return tuple(thumb.tobytes())
+
+    def verify_tile(self,key,index,image):
+        current=self.signature(image);expected=self.rows[key]["signatures"][index]
+        return sum(abs(a-b) for a,b in zip(current,expected))/len(expected)<=10
+
+    def can_attempt(self,key,index):
+        return self.rows[key]["attempts"].get(index,0)<3
+
+    def mark_attempt(self,key,index):
+        attempts=self.rows[key]["attempts"];attempts[index]=attempts.get(index,0)+1
+
+    def mark_read(self,key,index):
+        self.rows[key]["read"].add(index)
+
+    def is_read(self,key,index):
+        return index in self.rows[key]["read"]
+
+    def counts(self):
+        totals=[len(row["layout"][0]) if row["layout"] and not row["invalid"] else None
+                for row in self.rows.values()]
+        return {"photo_messages":len(totals),"tiles_detected":sum(n or 0 for n in totals),
+            "tiles_read":sum(len(row["read"]) for row in self.rows.values()),
+            "incomplete_messages":sum(n is None or len(row["read"])!=n for n,row in zip(totals,self.rows.values()))}
+
+def stitched_session_batch(session,snapshot_fn,grab,wheel,guard,settle,active,search_active,batch_size=3,cancel=False):
+    """First discover/stitch every row, then read verified cells on the reverse pass."""
+    guard();now=snapshot_fn();guard()
+    if session.initial is None:
+        session.initial=session.current=now;session.latest=now[7][2]
+    elif session_identity(now)!=session_identity(session.initial) or not session_position(session.current,now):
+        raise ValueError("Viewport changed between batches")
+    session.current=now
+    stitch=session.stitch
+    if stitch is None:raise ValueError("Missing stitch session")
+    def stable():
+        for i in range(3):
+            guard()
+            try:out=snapshot_fn()
+            except ValueError as e:
+                if str(e)!="Photo area is obscured" or i==2:raise
+                # A recently closed native preview can briefly leave an overlay.
+                # Recheck only, never click or scroll until the obstruction is gone.
+                settle();continue
+            guard()
+            if session_identity(out)!=session_identity(session.initial):raise ValueError("Target window changed")
+            return out
+        raise ValueError("Photo area is obscured")
+    def restore_step():
+        st=session.current
+        if session_position(session.initial,st):
+            session.restored=True;session.phase="done";return
+        if not session.history:
+            session.restored=False;session.phase="done";return
+        stride=session.history[-1]
+        guard();wheel(st,-stride);settle()
+        session.current=stable();session.history.pop();session.processed.clear()
+    images=[];meta=[];batch_rounds=0
+    if cancel:
+        stitch.finish();session.phase="restoring";session.reason="cancelled"
+    while session.phase=="searching" and search_active():
+        st=session.current;_,crossed,_,unknown,unavailable,unresolved=st[7][:6]
+        page_key=hashlib.sha256(repr(st[5]).encode()).digest()
+        if page_key not in session.reported_pages:
+            session.reported_pages.add(page_key);session.unknown+=unknown
+            session.unavailable+=unavailable;session.uncertain|=unresolved
+        if crossed:
+            stitch.finish();session.phase="reading";session.reason="date_range_crossed";break
+        if session.rounds>=MAX_SESSION_ROUNDS:
+            stitch.finish();session.phase="restoring";session.reason="session_scroll_limit";break
+        if batch_rounds>=8:break
+        stride=1
+        if session.delta:
+            stride=min(4,max(1,int((st[4][3]-st[4][1]-80)/session.delta)))
+            if st[6] is not None:stride=min(stride,max(1,int(st[6]/session.delta)-1))
+        if st[7][6]:stride=1
+        guard();wheel(st,stride);session.history.append(stride)
+        session.rounds+=1;session.notches+=stride;batch_rounds+=1
+        settle();after=stable();session.current=after
+        if after[5]==st[5] and after[3]==st[3]:
+            session.history.pop();session.no_progress+=1
+            if session.no_progress>=2:
+                stitch.finish();session.phase="restoring";session.reason="no_viewport_change";break
+        else:
+            session.no_progress=0
+            d=viewport_offset(st,after)
+            if stride==1 and d is not None and d>0:session.delta=d
+    while session.phase=="reading" and search_active():
+        st=session.current
+        for key,full,clip,day,sender,layout in reversed(st[7][6]):
+            if not layout:continue
+            for idx,(l,t,r,b) in reversed(list(enumerate(layout[0]))):
+                if len(images)>=batch_size or not search_active():break
+                rect=(l+full[0],t+full[1],r+full[0],b+full[1])
+                if stitch.is_read(key,idx) or not stitch.can_attempt(key,idx) or not contains(clip,rect):continue
+                attempt=(key,idx,rect)
+                if attempt in session.processed:continue
+                guard()
+                try:data=grab(st,rect)
+                except UnavailablePhoto:data=None
+                if stable()!=st:raise ValueError("Photo layout changed")
+                session.processed.add(attempt);stitch.mark_attempt(key,idx)
+                if data is None:continue
+                stitch.mark_read(key,idx)
+                fp=image_fingerprint(data)
+                if any(fp[0]==old[0] for old in session.seen):
+                    session.duplicates+=1;continue
+                similar=next((i+1 for i,old in enumerate(session.seen) if possible_same_photo(fp,old)),None)
+                if similar is not None:session.possible_duplicates+=1
+                session.seen.append(fp);session.count+=1
+                images.append(data);meta.append({"date":day,"sender":sender,"photo_number":session.count,
+                    "possible_duplicate_of":similar})
+                if session.count>=MAX_SESSION_PHOTOS:
+                    session.phase="restoring";session.reason="session_photo_limit";break
+            if session.phase!="reading" or len(images)>=batch_size or not search_active():break
+        if session.phase!="reading" or len(images)>=batch_size or not search_active():break
+        if stitch.counts()["incomplete_messages"]==0:
+            session.phase="restoring";break
+        restore_step()
+    if session.phase=="restoring":
+        while active() and session.phase=="restoring":restore_step()
+    guard();session.touched=time.monotonic()
+    coverage=stitch.counts()
+    complete=(session.phase=="done" and session.restored is True and session.reason=="date_range_crossed"
+              and session.latest and session.unknown==0 and session.unavailable==0 and not session.uncertain
+              and coverage["incomplete_messages"]==0)
+    reason=session.reason if session.phase in ("restoring","done") else (
+        "photo_batch_limit" if len(images)>=batch_size else "stitch_or_read_batch_limit")
+    return {"session_id":session.token,"phase":session.phase,"reason":reason,"count":len(images),
+        "total_unique":session.count,"duplicates_skipped":session.duplicates,"possible_duplicates":session.possible_duplicates,
+        "unavailable_candidates":session.unavailable,"unknown_metadata_candidates":session.unknown,
+        "rounds":session.rounds,"wheel_notches":session.notches,"position_restored":session.restored,
+        "complete_verified":complete,"date_boundary_reached":session.reason=="date_range_crossed",
+        "started_at_latest":session.latest,"photos":meta,"order":"newer_to_older" if session.phase=="searching" else "older_to_newer",
+        "more":session.phase!="done",**coverage},images
 
 # Conservative image geometry and cross-viewport album coverage.
 def _distance(a,b):
@@ -939,7 +1185,10 @@ def detect_layout(image,clip_top=False,clip_bottom=False):
         a,b=xs[0],xs[-1]+1
         if b-a>=w*.30 and len(xs)>=(b-a)*.70:
             spans[y]=(a,b)
-    bands=[(a,b) for a,b in _runs(sorted(spans),gap=4) if b-a>=65]
+    # Dark portions of a photo can temporarily resemble the chat background.
+    # Bridge only small vertical interruptions; the alignment, grid gutters,
+    # per-cell dimensions and preview match still have to verify independently.
+    bands=[(a,b) for a,b in _runs(sorted(spans),gap=10) if b-a>=65]
     if len(bands)!=1:return ()
     top,bottom=bands[0]
     top_known=top>=8
@@ -1055,23 +1304,57 @@ def preview_matches_thumbnail(thumb, preview):
     Comparison tolerates JPEG/resampling and minor borders, but not unrelated
     photos. This is only a second gate after row and viewer identity checks.
     """
-    from PIL import Image,ImageOps,ImageChops
-    t=thumb.convert("RGB")
-    p=preview.convert("RGB")
+    from PIL import Image,ImageOps,ImageChops,ImageStat
+    from math import sqrt
+    t=thumb.convert("RGB");p=preview.convert("RGB")
     if min(t.size+p.size)<48:return False
     def sample(img):
         return img.resize((24,24),Image.Resampling.BILINEAR)
     a=sample(t)
     if max(hi-lo for lo,hi in a.getextrema())<30:return False
-    for inset in (0,.02,.05):
+    a_inner=a.crop((3,3,21,21))
+    def pixels(img):
+        gray=img.convert("L")
+        return list(gray.get_flattened_data() if hasattr(gray,"get_flattened_data") else gray.getdata())
+    aa=pixels(a_inner)
+    def gradients(v):
+        return ([v[y*18+x+1]-v[y*18+x] for y in range(18) for x in range(17)]
+            +[v[(y+1)*18+x]-v[y*18+x] for y in range(17) for x in range(18)])
+    ga=gradients(aa)
+    def correlation(x,y):
+        mx=sum(x)/len(x);my=sum(y)/len(y)
+        xx=[i-mx for i in x];yy=[i-my for i in y]
+        denom=sqrt(sum(i*i for i in xx)*sum(i*i for i in yy))
+        return sum(i*j for i,j in zip(xx,yy))/denom if denom else 0
+    def compares(b):
+        inner=b.crop((3,3,21,21))
+        diff=ImageChops.difference(a_inner,inner)
+        raw=sum(ImageStat.Stat(diff).mean)/3
+        if raw<=15:return True
+        if raw>22:return False
+        # Permit small differences from thumbnail masks, lighting and resampling
+        # only if the luminance structures and gradients are independently strong.
+        core=sum(ImageStat.Stat(diff.crop((2,2,16,16))).mean)/3
+        if core>15:return False
+        bb=pixels(inner)
+        return correlation(aa,bb)>=.97 and correlation(ga,gradients(bb))>=.91
+    centers=((.5,.5),(.5,.45),(.5,.55),(.45,.5),(.55,.5),
+             (.5,.4),(.5,.6),(.4,.5),(.6,.5))
+    for inset in (0,.02,.05,.08):
         w,h=p.size
         q=p.crop((int(w*inset),int(h*inset),w-int(w*inset),h-int(h*inset)))
-        for centering in ((.5,.5),(.5,.45),(.5,.55)):
-            b=sample(ImageOps.fit(q,t.size,method=Image.Resampling.BILINEAR,centering=centering))
-            # Ignore rounded thumbnail edges and tiny UI icons.
-            diff=ImageChops.difference(a,b).crop((3,3,21,21))
-            score=diff.get_flattened_data() if hasattr(diff,'get_flattened_data') else diff.getdata()
-            if sum(sum(v) for v in score)/(18*18*3)<=15:return True
+        for center in centers:
+            fitted=ImageOps.fit(q,t.size,method=Image.Resampling.BILINEAR,centering=center)
+            if compares(sample(fitted)):return True
+            # LINE's rounded cell is inset after cover-cropping; correct in that
+            # coordinate space rather than assuming equal margins on the source.
+            fw,fh=fitted.size
+            for zoom in (.025,.05,.075):
+                mx,my=round(fw*zoom),round(fh*zoom)
+                for ox,oy in ((0,0),(-1,0),(1,0),(0,-1),(0,1)):
+                    dx,dy=ox*min(2,mx),oy*min(2,my)
+                    cropped=fitted.crop((mx+dx,my+dy,fw-mx+dx,fh-my+dy))
+                    if compares(sample(cropped)):return True
     return False
 
 # Strict, opt-in native LINE media viewer integration.
@@ -1141,7 +1424,7 @@ def visible_preview_crop(image,thumbnail):
         crop.close()
     return None
 
-def capture_preview(chat_hwnd,title,tile,guard,cleanup_guard,verify_tile=lambda:True):
+def capture_preview(chat_hwnd,title,tile,guard,cleanup_guard,verify_tile=lambda:True,verify_image=lambda image:True):
     """Return a JPEG from a matched preview, or fail without further navigation."""
     import win32gui,win32con
     from PIL import ImageGrab
@@ -1164,6 +1447,7 @@ def capture_preview(chat_hwnd,title,tile,guard,cleanup_guard,verify_tile=lambda:
     with ImageGrab.grab(bbox=tile,all_screens=True) as thumbnail:
         guard()
         if not verify_tile():raise ValueError("Preview tile changed before click")
+        if not verify_image(thumbnail):raise UnavailablePhoto("Current thumbnail differs from stitched tile")
         foreground_uncovered(chat_hwnd,[tile])
         l,t,r,b=tile
         try:

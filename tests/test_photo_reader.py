@@ -302,6 +302,101 @@ class TileTests(unittest.TestCase):
         cov.rows["row"]["read"].remove(0)
         self.assertEqual(cov.counts()["incomplete_messages"],1)
 
+    def test_cross_viewport_stitch_releases_pixels_and_detects_eight(self):
+        from photo_reader import RowStitch
+        row=Image.new("RGB",(384,508),(43,43,43))
+        for y in range(4):
+            for x in range(2):
+                row.paste(pattern(109,109,x+y*2),(58+x*110,28+y*110))
+        st=RowStitch();full=(100,100,484,608)
+        st.register("row",full)
+        for t,b in ((250,508),(90,390),(0,225)):
+            st.add("row",full,(100,100+t,484,100+b),row.crop((0,t,384,b)))
+        self.assertEqual(len(st.layout("row")[0]),8)
+        self.assertEqual(st.bytes,0)
+        self.assertIsNone(st.rows["row"]["canvas"])
+        for i,box in enumerate(st.layout("row")[0]):
+            self.assertTrue(st.verify_tile("row",i,row.crop(box)))
+            self.assertFalse(st.verify_tile("row",i,Image.new("RGB",(100,100),"white")))
+            st.mark_read("row",i)
+        self.assertEqual(st.counts()["incomplete_messages"],0)
+
+    def test_album_with_dark_photo_band_still_has_eight_tiles(self):
+        row=Image.new("RGB",(384,508),(43,43,43))
+        for y in range(4):
+            for x in range(2):
+                row.paste(pattern(109,109,x+y*2),(58+x*110,28+y*110))
+        ImageDraw.Draw(row).rectangle((58,298,276,303),fill=(43,43,43))
+        self.assertEqual(len(detect_tiles(row)),8)
+
+    def test_cross_viewport_stitch_rejects_conflicting_overlap(self):
+        from photo_reader import RowStitch
+        st=RowStitch();full=(0,0,384,508)
+        st.register("row",full)
+        st.add("row",full,(0,150,384,508),Image.new("RGB",(384,358),(220,50,70)))
+        st.add("row",full,(0,0,384,300),Image.new("RGB",(384,300),(50,200,60)))
+        self.assertIsNone(st.layout("row"))
+        self.assertEqual(st.bytes,0)
+        self.assertEqual(st.counts()["incomplete_messages"],1)
+
+    def test_cross_viewport_stitch_does_not_join_disconnected_strips(self):
+        from photo_reader import RowStitch
+        st=RowStitch();full=(0,0,384,508)
+        st.register("row",full)
+        st.add("row",full,(0,250,384,508),Image.new("RGB",(384,258),(200,50,70)))
+        st.add("row",full,(0,0,384,200),Image.new("RGB",(384,200),(200,50,70)))
+        self.assertIsNone(st.layout("row"))
+        st.finish()
+        self.assertEqual(st.bytes,0)
+        self.assertEqual(st.counts()["incomplete_messages"],1)
+
+    def test_stitched_reverse_pass_reads_each_tile_and_deduplicates(self):
+        from photo_reader import RowStitch,PhotoQuery,PhotoSearchSession,stitched_session_batch,encode_crop
+        row=Image.new("RGB",(384,508),(43,43,43))
+        for y in range(4):
+            for x in range(2):
+                row.paste(pattern(109,109,x+y*2),(58+x*110,28+y*110))
+        q=PhotoQuery.create("2026-01-01","2026-01-01","TEST",preview=True)
+        s=PhotoSearchSession("TEST",True,q,lambda:None)
+        s.stitch=RowStitch();position=[0];visited=[];obscured=[False]
+        bounds=(0,0,384,300)
+        def state():
+            n=position[0]
+            if n==1 and not obscured[0]:
+                obscured[0]=True;raise ValueError("Photo area is obscured")
+            full=(0,-208+n*100,384,300+n*100)
+            clip=(0,max(0,full[1]),384,min(300,full[3]))
+            obs=()
+            if n<4 and clip[1]<clip[3]:
+                if s.phase=="searching":
+                    s.stitch.register("row",full)
+                    s.stitch.add("row",full,clip,row.crop((0,clip[1]-full[1],384,clip[3]-full[1])))
+                obs=(("row",full,clip,"2026-01-01","TEST",s.stitch.layout("row")),)
+            anchors=((b"a",(0,n*100,384,n*100+20)),(b"b",(0,n*100+40,384,n*100+60)))
+            return (1,2,(0,0,384,300),[o[2] for o in obs],bounds,anchors,None,
+                    ((),n>=4,n==0,0,0,False,obs))
+        def wheel(st,direction):
+            position[0]+=1 if direction>0 else -1
+        def grab(st,rect):
+            self.assertEqual(s.phase,"reading")
+            full=st[7][6][0][1]
+            boxes=s.stitch.layout("row")[0]
+            local=tuple(v-full[i%2] for i,v in enumerate(rect))
+            idx=boxes.index(local)
+            visited.append(idx)
+            return encode_crop(pattern(220,220,15 if idx in (0,1) else 25+idx*20))
+        for _ in range(12):
+            m,images=stitched_session_batch(s,state,grab,wheel,lambda:None,lambda:None,lambda:True,lambda:True,3)
+            self.assertLessEqual(len(images),3)
+            if not m["more"]:break
+        self.assertEqual(sorted(visited),list(range(8)))
+        self.assertEqual(m["tiles_read"],8)
+        self.assertEqual(m["duplicates_skipped"],1)
+        self.assertEqual(m["total_unique"],7)
+        self.assertTrue(m["position_restored"])
+        self.assertTrue(m["complete_verified"])
+        self.assertEqual(s.stitch.bytes,0)
+
     def test_no_photo_no_guess(self):
         row=Image.new("RGB",(384,275),(43,43,43))
         d=ImageDraw.Draw(row)
@@ -322,6 +417,8 @@ class TileTests(unittest.TestCase):
         photo=pattern(220,290,15)
         thumb=ImageOps.fit(photo,(109,109))
         self.assertTrue(preview_matches_thumbnail(thumb,photo))
+        inset=thumb.crop((4,4,105,105)).resize((109,109))
+        self.assertTrue(preview_matches_thumbnail(inset,photo))
         unrelated=Image.new("RGB",(220,290),(230,20,15))
         self.assertFalse(preview_matches_thumbnail(thumb,unrelated))
         from photo_reader import visible_preview_crop
