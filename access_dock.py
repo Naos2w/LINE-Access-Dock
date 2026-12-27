@@ -590,7 +590,10 @@ class Dock:
         tk.Label(nav,text=f"已授權 {len(names)}",fg=p["accent"],bg=p["base"]).pack(side="left",padx=3)
         self.edit_pending_btn=ttk.Button(nav,text=f"待選 {len(self.pending)+len(self.intents)}",width=8,command=self.toggle_review)
         self.edit_pending_btn.pack(side="right")
-        ttk.Button(f,text="檢查更新",command=self.check_update).pack(fill="x",padx=4,pady=2)
+        tools=tk.Frame(f,bg=p["base"])
+        tools.pack(fill="x",padx=4,pady=2)
+        ttk.Button(tools,text="照片授權",command=self.photo_permissions).pack(side="left",expand=True,fill="x")
+        ttk.Button(tools,text="檢查更新",command=self.check_update).pack(side="right",expand=True,fill="x")
         ttk.Label(f,text="選取要撤銷的授權（不刪除聊天室）",wraplength=232).pack(fill="x",padx=4,pady=(2,4))
         view=self.list_widget(f)
         def format_row(n):
@@ -628,6 +631,43 @@ class Dock:
         ttk.Button(row,text="全選／取消",command=all_revoke).pack(side="left")
         ttk.Button(row,text="復原",command=self.open_backups,width=5).pack(side="right")
         ttk.Button(row,text="備份",command=self.backup_now,width=5).pack(side="right",padx=3)
+
+    def photo_permissions(self):
+        if self.modal or self.pending or self.intents or self.commit_requested:
+            self.status.set("請先套用或清除待選項目")
+            return
+        from photo_reader import photo_names, save_permissions
+        try:
+            data,raw=self.store.load()
+            names=sorted(n for n,c in rules(data).items() if c.get("read"))
+            approved=photo_names(ROOT,raw,names)
+        except Exception:
+            self.status.set("無法安全載入授權")
+            return
+        self.modal=True
+        dialog=tk.Toplevel(self.root)
+        dialog.title("LINE 照片授權")
+        dialog.attributes("-topmost",True)
+        dialog.geometry("340x360")
+        ttk.Label(dialog,text="僅已授權聊天室；允許 AI 按需擷取可見照片。文字權限變更後須重新確認。",wraplength=310).pack(fill="x",padx=12,pady=10)
+        lst=tk.Listbox(dialog,selectmode="multiple",exportselection=False)
+        lst.pack(fill="both",expand=True,padx=12,pady=4)
+        for i,name in enumerate(names):
+            lst.insert("end",name)
+            if name in approved:
+                lst.selection_set(i)
+        def finish():
+            self.modal=False
+            dialog.destroy()
+        def apply():
+            try:
+                save_permissions(ROOT,raw,[names[i] for i in lst.curselection()])
+                self.status.set("照片授權已更新")
+                finish()
+            except Exception:
+                messagebox.showerror("照片授權","設定已變更，請重新開啟授權。",parent=dialog)
+        ttk.Button(dialog,text="套用",command=apply).pack(fill="x",padx=12,pady=8)
+        dialog.protocol("WM_DELETE_WINDOW",finish)
 
     def check_update(self):
         if self.modal or self.pending or self.intents or self.commit_requested or self.restore_data:

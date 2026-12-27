@@ -26,3 +26,5 @@ build/
 source/
 
 .update.lock
+
+photo-permissions.json

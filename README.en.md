@@ -41,3 +41,6 @@ Run synthetic tests using `.\.venv\Scripts\python.exe -m unittest discover -s te
 
 ### Update checks
 From v0.1.1, open Edit > Check update. The public GitHub release is queried only on demand; confirmation is required before downloading and applying. No chat data is transmitted. Disconnect MCP first. Use manual upgrade for Git checkouts, changed dependencies, watcher source, or package manifest. Release SHA-256 is verified (not an independent signature); failed source replacement attempts rollback. v0.1.0 requires a manual upgrade first.
+## Photo reading (v0.2.0)
+
+Open Edit > Photo permissions and separately approve a text-allowlisted chat. Any change to the text policy invalidates photo grants. Manually open the approved chat (groups require their own popped-out window) and keep it foreground with the entire photo message visible. Ask the AI to list visible photos and read selected indices with explicit consent. Returns bounded JPEG MCP image blocks for vision-capable clients; image crops may include message-row metadata, not original media. Only the target LINE window is captured in memory, no auto-open, scrolling, cache scanning, background sync or local image files. If the UI does not expose stable photo bounds, the tool fails closed. Keep photo-permissions.json private. v0.1.1 requires a manual upgrade because the package manifest changes.
