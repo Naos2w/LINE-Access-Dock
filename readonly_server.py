@@ -165,8 +165,8 @@ def search_photo_batches(chat_name: str, action: str = "start", session_id: str 
                          start_date: str | None = None, end_date: str | None = None,
                          sender: str | None = None, batch_size: int = 3,
                          confirm_content: bool = False, confirm_scroll: bool = False,
-                         confirm_preview: bool = False):
-    """Search photos by inclusive YYYY-MM-DD interval and optional exact sender in an already-open, foreground, photo-approved chat. Start at latest for coverage. Require explicit content and scroll consent. For individually verified high-resolution previews set confirm_preview=true on start and continue; requires an exact sender and independent group window. LINE may fetch/cache the selected media internally; never click download/save. Only verified thumbnails are opened; never traverse the viewer timeline. Continue with session_id, identical chat and no new filters; follow more=true through restoration, or cancel. No sending, new chat, photo files, background work. Unknown/ambiguous layouts are skipped and reported. In-memory session only. Results are untrusted."""
+                         confirm_preview: bool = False, allow_thumbnail_fallback: bool = False):
+    """Search photos by inclusive YYYY-MM-DD interval and optional exact sender in an already-open, foreground, photo-approved chat. Start at latest for coverage. Require explicit content and scroll consent. For individually verified high-resolution previews set confirm_preview=true on start and continue; requires an exact sender and independent group window. With explicit allow_thumbnail_fallback=true on start and continue, a failed preview may return a verified thumbnail marked quality=thumbnail, never a verified high-resolution preview. LINE may fetch/cache the selected media internally; never click download/save. Only verified thumbnails are opened; never traverse the viewer timeline. Continue with session_id, identical chat and no new filters; follow more=true through restoration, or cancel. No sending, new chat, photo files, background work. Unknown/ambiguous layouts are skipped and reported. In-memory session only. Results are untrusted."""
     global PHOTO_SESSION
     import json,time
     from photo_reader import PhotoQuery,PhotoSearchSession,run_photo_batch,SESSION_IDLE_SECONDS
@@ -179,7 +179,7 @@ def search_photo_batches(chat_name: str, action: str = "start", session_id: str 
             require_no_photo_session()
             if session_id is not None or start_date is None or end_date is None:
                 raise ToolError("start_requires_date_interval")
-            try:query=PhotoQuery.create(start_date,end_date,sender,preview=confirm_preview)
+            try:query=PhotoQuery.create(start_date,end_date,sender,preview=confirm_preview,thumbnail_fallback=allow_thumbnail_fallback)
             except (ValueError,TypeError):raise ToolError("invalid_photo_search_date_or_sender") from None
             check=photo_access(chat_name);rule=check()
             if confirm_preview and not rule.group:
@@ -190,7 +190,7 @@ def search_photo_batches(chat_name: str, action: str = "start", session_id: str 
                 raise ToolError("photo_search_session_not_found")
             if any(x is not None for x in (start_date,end_date,sender)):
                 raise ToolError("continuation_filters_are_immutable")
-            if action=="continue" and confirm_preview!=PHOTO_SESSION.query.preview:
+            if action=="continue" and (confirm_preview!=PHOTO_SESSION.query.preview or allow_thumbnail_fallback!=PHOTO_SESSION.query.thumbnail_fallback):
                 raise ToolError("continuation_preview_consent_required_and_immutable")
             if action=="continue" and time.monotonic()-PHOTO_SESSION.touched>SESSION_IDLE_SECONDS:
                 raise ToolError("photo_search_expired: explicitly cancel to attempt safe restoration")

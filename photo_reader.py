@@ -563,8 +563,9 @@ class PhotoQuery:
     sender: str | None
     today: date
     preview: bool=False
+    thumbnail_fallback: bool=False
     @classmethod
-    def create(cls,start,end,sender=None,today=None,preview=False):
+    def create(cls,start,end,sender=None,today=None,preview=False,thumbnail_fallback=False):
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2}",start) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}",end):
             raise ValueError("Use YYYY-MM-DD dates")
         a,b=date.fromisoformat(start),date.fromisoformat(end)
@@ -574,7 +575,8 @@ class PhotoQuery:
         if sender is not None and (not sender.strip() or len(sender)>150):
             raise ValueError("Invalid exact sender")
         if preview and sender is None:raise ValueError("Preview requires exact sender")
-        return cls(a,b,sender,today,bool(preview))
+        if thumbnail_fallback and not preview:raise ValueError("Thumbnail fallback requires preview consent")
+        return cls(a,b,sender,today,bool(preview),bool(thumbnail_fallback))
 
 def filtered_photo_rows(lst,client,query):
     """Attach only verified date/sender context to eligible photo rows.
@@ -897,8 +899,29 @@ def run_photo_batch(session,batch_size=3,cancel=False):
                                 verified.append((key,i))
                     if len(verified)!=1:raise ValueError("Ambiguous stitched tile")
                     key,i=verified[0]
-                    return capture_preview(hwnd,session.name,rect,guard,cleanup_guard,
-                        lambda:state()==st,lambda image:session.stitch.verify_tile(key,i,image))
+                    try:
+                        data=capture_preview(hwnd,session.name,rect,guard,cleanup_guard,
+                            lambda:state()==st,lambda image:session.stitch.verify_tile(key,i,image))
+                        return data,"preview"
+                    except UnavailablePhoto:
+                        if not session.query.thumbnail_fallback:raise
+                        # Never bypass a safety error.
+                        for attempt in range(3):
+                            guard()
+                            try:
+                                if state()!=st:raise ValueError("Fallback tile layout changed")
+                                foreground_uncovered(hwnd,[rect])
+                                break
+                            except ValueError as exc:
+                                if str(exc)!="Photo area is obscured" or attempt==2:raise
+                                time.sleep(.45)
+                        with ImageGrab.grab(bbox=rect,all_screens=True) as thumb:
+                            guard()
+                            if state()!=st:raise ValueError("Fallback tile layout changed")
+                            foreground_uncovered(hwnd,[rect])
+                            if not session.stitch.verify_tile(key,i,thumb):
+                                raise UnavailablePhoto("Fallback thumbnail differs from stitched tile")
+                            return encode_crop(thumb),"thumbnail"
                 foreground_uncovered(hwnd,[rect])
                 with ImageGrab.grab(window=hwnd) as img:
                     with crop_client(img,client,rect) as crop:return encode_crop(crop)
@@ -927,7 +950,7 @@ class RowStitch:
         w,h=full[2]-full[0],full[3]-full[1]
         if key not in self.rows:
             self.rows[key]={"size":(w,h),"canvas":None,"covered":bytearray(h) if 0<h<=1600 else bytearray(),
-                "layout":None,"read":set(),"attempts":{},"signatures":(),
+                "layout":None,"read":set(),"qualities":{},"attempts":{},"signatures":(),
                 "invalid":not (140<=w<=1600 and 80<=h<=1600)}
         elif self.rows[key]["size"]!=(w,h):
             self.reject(key)
@@ -1011,8 +1034,10 @@ class RowStitch:
     def mark_attempt(self,key,index):
         attempts=self.rows[key]["attempts"];attempts[index]=attempts.get(index,0)+1
 
-    def mark_read(self,key,index):
+    def mark_read(self,key,index,quality="preview"):
+        if quality not in ("preview","thumbnail"):raise ValueError("Invalid photo quality")
         self.rows[key]["read"].add(index)
+        self.rows[key]["qualities"][index]=quality
 
     def is_read(self,key,index):
         return index in self.rows[key]["read"]
@@ -1022,6 +1047,8 @@ class RowStitch:
                 for row in self.rows.values()]
         return {"photo_messages":len(totals),"tiles_detected":sum(n or 0 for n in totals),
             "tiles_read":sum(len(row["read"]) for row in self.rows.values()),
+            "preview_tiles_read":sum(list(row["qualities"].values()).count("preview") for row in self.rows.values()),
+            "thumbnail_tiles_read":sum(list(row["qualities"].values()).count("thumbnail") for row in self.rows.values()),
             "incomplete_messages":sum(n is None or len(row["read"])!=n for n,row in zip(totals,self.rows.values()))}
 
 def stitched_session_batch(session,snapshot_fn,grab,wheel,guard,settle,active,search_active,batch_size=3,cancel=False):
@@ -1102,7 +1129,10 @@ def stitched_session_batch(session,snapshot_fn,grab,wheel,guard,settle,active,se
                 if stable()!=st:raise ValueError("Photo layout changed")
                 session.processed.add(attempt);stitch.mark_attempt(key,idx)
                 if data is None:continue
-                stitch.mark_read(key,idx)
+                data,quality=data if isinstance(data,tuple) else (data,"preview")
+                if quality=="thumbnail" and not session.query.thumbnail_fallback:
+                    raise ValueError("Thumbnail fallback not authorized")
+                stitch.mark_read(key,idx,quality)
                 fp=image_fingerprint(data)
                 if any(fp[0]==old[0] for old in session.seen):
                     session.duplicates+=1;continue
@@ -1110,7 +1140,7 @@ def stitched_session_batch(session,snapshot_fn,grab,wheel,guard,settle,active,se
                 if similar is not None:session.possible_duplicates+=1
                 session.seen.append(fp);session.count+=1
                 images.append(data);meta.append({"date":day,"sender":sender,"photo_number":session.count,
-                    "possible_duplicate_of":similar})
+                    "possible_duplicate_of":similar,"quality":quality,"preview_verified":quality=="preview"})
                 if session.count>=MAX_SESSION_PHOTOS:
                     session.phase="restoring";session.reason="session_photo_limit";break
             if session.phase!="reading" or len(images)>=batch_size or not search_active():break
@@ -1122,16 +1152,18 @@ def stitched_session_batch(session,snapshot_fn,grab,wheel,guard,settle,active,se
         while active() and session.phase=="restoring":restore_step()
     guard();session.touched=time.monotonic()
     coverage=stitch.counts()
-    complete=(session.phase=="done" and session.restored is True and session.reason=="date_range_crossed"
+    coverage_verified=(session.phase=="done" and session.restored is True and session.reason=="date_range_crossed"
               and session.latest and session.unknown==0 and session.unavailable==0 and not session.uncertain
               and coverage["incomplete_messages"]==0)
+    complete=coverage_verified and coverage["thumbnail_tiles_read"]==0
     reason=session.reason if session.phase in ("restoring","done") else (
         "photo_batch_limit" if len(images)>=batch_size else "stitch_or_read_batch_limit")
     return {"session_id":session.token,"phase":session.phase,"reason":reason,"count":len(images),
         "total_unique":session.count,"duplicates_skipped":session.duplicates,"possible_duplicates":session.possible_duplicates,
         "unavailable_candidates":session.unavailable,"unknown_metadata_candidates":session.unknown,
         "rounds":session.rounds,"wheel_notches":session.notches,"position_restored":session.restored,
-        "complete_verified":complete,"date_boundary_reached":session.reason=="date_range_crossed",
+        "complete_verified":complete,"coverage_verified":coverage_verified,
+        "date_boundary_reached":session.reason=="date_range_crossed",
         "started_at_latest":session.latest,"photos":meta,"order":"newer_to_older" if session.phase=="searching" else "older_to_newer",
         "more":session.phase!="done",**coverage},images
 
@@ -1417,7 +1449,15 @@ def visible_preview_crop(image,thumbnail):
     if xs and ys:
         box=(min(xs),min(ys),max(xs)+1,max(ys)+1)
         if min(box[2]-box[0],box[3]-box[1])>=96:candidates.append(box)
-    candidates.append((0,0,w,h))
+    # The bright-content estimate can trim dark image edges. Preserve them
+    # using a second, conservative near-black letterbox estimate.
+    def content(samples):return sum(max(p)>8 for p in samples)>=len(samples)*.15
+    ys=[y for y in range(h) if content([px[x,y] for x in range(w//3,2*w//3,3)])]
+    xs=[x for x in range(w) if content([px[x,y] for y in range(h//3,2*h//3,3)])]
+    if xs and ys:
+        box=(min(xs),min(ys),max(xs)+1,max(ys)+1)
+        if min(box[2]-box[0],box[3]-box[1])>=96 and box not in candidates:candidates.append(box)
+    if (0,0,w,h) not in candidates:candidates.append((0,0,w,h))
     for box in candidates:
         crop=im.crop(box)
         if preview_matches_thumbnail(thumbnail,crop):return crop

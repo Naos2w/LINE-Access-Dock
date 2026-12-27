@@ -351,12 +351,23 @@ class TileTests(unittest.TestCase):
         self.assertEqual(st.counts()["incomplete_messages"],1)
 
     def test_stitched_reverse_pass_reads_each_tile_and_deduplicates(self):
+        self.check_reverse_pass(False)
+
+    def test_stitched_fallback_reports_coverage_separately(self):
+        self.check_reverse_pass(True)
+
+    def test_fallback_requires_preview_consent(self):
+        from photo_reader import PhotoQuery
+        with self.assertRaises(ValueError):
+            PhotoQuery.create("2026-01-01","2026-01-01","TEST",thumbnail_fallback=True)
+
+    def check_reverse_pass(self,fallback):
         from photo_reader import RowStitch,PhotoQuery,PhotoSearchSession,stitched_session_batch,encode_crop
         row=Image.new("RGB",(384,508),(43,43,43))
         for y in range(4):
             for x in range(2):
                 row.paste(pattern(109,109,x+y*2),(58+x*110,28+y*110))
-        q=PhotoQuery.create("2026-01-01","2026-01-01","TEST",preview=True)
+        q=PhotoQuery.create("2026-01-01","2026-01-01","TEST",preview=True,thumbnail_fallback=fallback)
         s=PhotoSearchSession("TEST",True,q,lambda:None)
         s.stitch=RowStitch();position=[0];visited=[];obscured=[False]
         bounds=(0,0,384,300)
@@ -384,17 +395,23 @@ class TileTests(unittest.TestCase):
             local=tuple(v-full[i%2] for i,v in enumerate(rect))
             idx=boxes.index(local)
             visited.append(idx)
-            return encode_crop(pattern(220,220,15 if idx in (0,1) else 25+idx*20))
+            return encode_crop(pattern(220,220,15 if idx in (0,1) else 25+idx*20)), "thumbnail" if fallback and idx==2 else "preview"
+        qualities=[]
         for _ in range(12):
             m,images=stitched_session_batch(s,state,grab,wheel,lambda:None,lambda:None,lambda:True,lambda:True,3)
             self.assertLessEqual(len(images),3)
+            qualities.extend((p["quality"],p["preview_verified"]) for p in m["photos"])
             if not m["more"]:break
         self.assertEqual(sorted(visited),list(range(8)))
         self.assertEqual(m["tiles_read"],8)
         self.assertEqual(m["duplicates_skipped"],1)
         self.assertEqual(m["total_unique"],7)
         self.assertTrue(m["position_restored"])
-        self.assertTrue(m["complete_verified"])
+        self.assertTrue(m["coverage_verified"])
+        self.assertEqual(m["complete_verified"],not fallback)
+        self.assertEqual(m["thumbnail_tiles_read"],int(fallback))
+        self.assertEqual(m["preview_tiles_read"],8-int(fallback))
+        self.assertEqual(qualities.count(("thumbnail",False)),int(fallback))
         self.assertEqual(s.stitch.bytes,0)
 
     def test_no_photo_no_guess(self):
