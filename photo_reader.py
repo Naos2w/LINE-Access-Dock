@@ -62,9 +62,15 @@ def photo_rows(lst,client,include_anchors=False):
     bounds=tuple(lst.rect())
     result=[]
     anchors=[]
+    nearby=None
     for node in lst.children():
         rect=tuple(node.rect())
         if not overlaps(bounds,rect):
+            if (include_anchors and rect[1]<bounds[1] and 48<=rect[3]-rect[1]<=bounds[3]-bounds[1]
+                and bounds[1]-rect[1]<=max(600,bounds[3]-bounds[1])
+                and node.control_type in ("Text","Image") and media_kind(node.name)=="photo"):
+                dist=bounds[1]-rect[1]
+                nearby=dist if nearby is None else min(nearby,dist)
             continue
         kind=node.control_type
         if kind not in ("Text","Image"):
@@ -76,13 +82,16 @@ def photo_rows(lst,client,include_anchors=False):
             continue
         l,t,r,b=rect
         if not contains(bounds,rect) or not contains(client,rect):
+            if include_anchors and rect[1]<bounds[1] and rect[3]-rect[1]<=bounds[3]-bounds[1]:
+                dist=bounds[1]-rect[1]
+                nearby=dist if nearby is None else min(nearby,dist)
             continue
         if not (48 <= r-l <= MAX_SIDE*2 and 48 <= b-t <= MAX_SIDE*2 and (r-l)*(b-t) <= MAX_PIXELS):
             continue
         if any(overlaps(rect,old) for old in result):
             raise ValueError("Ambiguous overlapping photo controls")
         result.append(rect)
-    return sorted(result,key=lambda v:(v[1],v[0])),tuple(anchors)
+    return sorted(result,key=lambda v:(v[1],v[0])),tuple(anchors),nearby
 
 def photo_rects(panel,client):
     from accessible_line.line_ui import _message_list
@@ -128,7 +137,7 @@ def snapshot(name, group, include_scroll=False):
         raise ValueError("Window exceeds capture size limit")
     from accessible_line.line_ui import _message_list
     lst=_message_list(p)
-    rects,anchors=photo_rows(lst,client,include_scroll)
+    rects,anchors,nearby=photo_rows(lst,client,include_scroll)
     foreground_uncovered(hwnd,rects)
     basic=(hwnd,known.pid,client,rects)
     if not include_scroll:
@@ -140,7 +149,7 @@ def snapshot(name, group, include_scroll=False):
     foreground_uncovered(hwnd,[(x,y,x+1,y+1)])
     if not anchors:
         raise ValueError("Cannot verify viewport position")
-    return basic+(bounds,anchors)
+    return basic+(bounds,anchors,nearby)
 
 
 def crop_client(img,client,rect):
@@ -320,8 +329,10 @@ def scan_pages(snapshot_fn, grab, wheel, guard, *, max_photos, max_scrolls, sett
             viewport_offset(initial,now) in (-2,-1,0,1,2))
     images=[]
     seen=set()
-    steps=0
+    history=[]
     scrolls=0
+    wheel_notches=0
+    last_delta=None
     unavailable=0
     restored=True
     stop="scroll_limit"
@@ -357,28 +368,42 @@ def scan_pages(snapshot_fn, grab, wheel, guard, *, max_photos, max_scrolls, sett
                     stop="search_time_limit"
                 break
             before=state
-            wheel(before,1)
-            steps+=1
+            stride=1
+            # Calibrate using an observed single notch, then accelerate only in
+            # the confirmed blank gap before the next fully displayable photo.
+            if len(before)>6 and last_delta and last_delta>0:
+                height=before[4][3]-before[4][1]
+                distance=before[6]
+                limit=min(4,max(1,int((height-80)/last_delta)))
+                if distance is not None:
+                    limit=min(limit,max(1,int(distance/last_delta)-1))
+                stride=limit
+            wheel(before,stride)
+            history.append(stride)
             scrolls+=1
+            wheel_notches+=stride
             settle()
             state=stable()
+            delta=viewport_offset(before,state)
+            if stride==1 and delta is not None and delta>0:
+                last_delta=delta
             if state==before:
-                steps-=1
+                history.pop()
                 stop="no_viewport_change"
                 break
     finally:
-        if steps:
+        if history:
             restored=False
             # Do not fight the user or send input after a guard failure or timeout.
             try:
                 now=stable()
-                for _ in range(steps):
+                for stride in reversed(history):
                     if not active():
                         break
                     if restored_position(now):
                         restored=True
                         break
-                    wheel(now,-1)
+                    wheel(now,-stride)
                     settle()
                     now=stable()
                 if not restored and active():
@@ -394,7 +419,7 @@ def scan_pages(snapshot_fn, grab, wheel, guard, *, max_photos, max_scrolls, sett
             except Exception:
                 restored=False
     guard()
-    return {"count":len(images),"scrolls":scrolls,"position_restored":restored,
+    return {"count":len(images),"scrolls":scrolls,"wheel_notches":wheel_notches,"position_restored":restored,
             "stop_reason":stop,"unavailable_candidates":unavailable,"order":"newer_to_older"},images
 
 def scan(name,group,max_photos,max_scrolls,check):
@@ -431,7 +456,7 @@ def scan(name,group,max_photos,max_scrolls,check):
                 return snapshot(name,group,True)
             def wheel(current,direction):
                 guard()
-                hwnd,pid,client,_,bounds,_=current
+                hwnd,pid,client,_,bounds,*_=current
                 if group:
                     # Exact-title independent group windows cannot change chats in place.
                     # Still validate the foreground, PID and client geometry before every post.
@@ -446,10 +471,13 @@ def scan(name,group,max_photos,max_scrolls,check):
                 y=(bounds[1]+bounds[3])//2
                 foreground_uncovered(hwnd,[(x,y,x+1,y+1)])
                 guard()
-                poster.wheel(hwnd,x,y,direction)
+                for _ in range(abs(direction)):
+                    guard()
+                    foreground_uncovered(hwnd,[(x,y,x+1,y+1)])
+                    poster.wheel(hwnd,x,y,1 if direction>0 else -1)
             def grab(current,rect):
                 guard()
-                hwnd,_,client,_,_,_=current
+                hwnd,_,client,*_=current
                 with ImageGrab.grab(window=hwnd) as img:
                     with crop_client(img,client,rect) as crop:
                         return encode_crop(crop)

@@ -163,3 +163,25 @@ class Photos(unittest.TestCase):
         self.assertEqual(meta["stop_reason"],"search_time_limit")
         self.assertEqual(pos[0],0)
         self.assertEqual(images,[])
+
+    def test_adaptive_scroll_rounds_restore_recorded_strides(self):
+        pos=[0]
+        calls=[]
+        def state():
+            y=pos[0]*91
+            rects=((10,30,100,180),) if pos[0]>=8 else []
+            near=max(1,800-y) if y>=300 and y<800 else None
+            return (1,2,(0,0,500,475),rects,(0,0,500,475),
+                ((b"a",(0,y,50,y+20)),(b"b",(0,y+40,50,y+70))),near)
+        def wheel(st,direction):
+            self.assertEqual(st,state())
+            self.assertLessEqual(abs(direction),4)
+            calls.append(direction)
+            pos[0]+=direction
+        meta,images=p.scan_pages(state,lambda *_:"older",wheel,lambda:None,max_photos=1,
+            max_scrolls=8,settle=lambda:None,active=lambda:True)
+        self.assertEqual(images,["older"])
+        self.assertTrue(meta["position_restored"])
+        self.assertEqual(pos[0],0)
+        self.assertGreater(max(calls),1)
+        self.assertLessEqual(meta["wheel_notches"],32)
