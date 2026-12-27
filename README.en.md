@@ -44,3 +44,7 @@ From v0.1.1, open Edit > Check update. The public GitHub release is queried only
 ## Photo reading (v0.2.0)
 
 Open Edit > Photo permissions and separately approve a text-allowlisted chat. Any change to the text policy invalidates photo grants. Manually open the approved chat (groups require their own popped-out window) and keep it foreground with the entire photo message visible. Ask the AI to list visible photos and read selected indices with explicit consent. Returns bounded JPEG MCP image blocks for vision-capable clients; image crops may include message-row metadata, not original media. Only the target LINE window is captured in memory, no auto-open, scrolling, cache scanning, background sync or local image files. If the UI does not expose stable photo bounds, the tool fails closed. Keep photo-permissions.json private. v0.1.1 requires a manual upgrade because the package manifest changes.
+
+## On-demand photo history scan (v0.2.1 candidate)
+
+Use scan_photos only for an already-open, foreground, separately photo-approved chat, with explicit consent for content and scrolling. Searches toward older messages: at most 3 photos and 8 wheel steps (6 by default). No chat switching, physical cursor movement, original media download, or background sync. Stops on user input, permission or window changes; attempts viewport restoration when safe and reports position_restored. Complete history and exact restoration are not guaranteed. The original read_photos remains scroll-free.

@@ -23,11 +23,13 @@ class ReadOnlyMcpTests(unittest.IsolatedAsyncioTestCase):
             async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
                 await session.initialize()
                 names = {tool.name for tool in (await session.list_tools()).tools}
-                self.assertEqual(names, {"get_status", "list_allowed_chats", "read_messages", "list_visible_photos", "read_photos"})
+                self.assertEqual(names, {"get_status", "list_allowed_chats", "read_messages", "list_visible_photos", "read_photos", "scan_photos"})
                 result = await session.call_tool("read_messages", {"chat_name": "TEST_NOT_ALLOWED", "limit": 1})
                 self.assertTrue(result.is_error)
                 for name,args in (
                     ("list_visible_photos",{"chat_name":"TEST_NOT_ALLOWED"}),
+                    ("scan_photos",{"chat_name":"TEST_NOT_ALLOWED","confirm_content":True,"confirm_scroll":True}),
+                    ("scan_photos",{"chat_name":"TEST_NOT_ALLOWED","confirm_content":True}),
                     ("read_photos",{"chat_name":"TEST_NOT_ALLOWED","indices":[1],"confirm_content":True}),
                     ("read_photos",{"chat_name":"TEST_NOT_ALLOWED","indices":[1]}),
                 ):
@@ -59,6 +61,10 @@ class ReadOnlyMcpTests(unittest.IsolatedAsyncioTestCase):
                 "    ImageDraw.Draw(img).rectangle((5,5,50,50),fill='blue')\n"
                 "    return 1,[] if metadata_only else [p.encode_crop(img)]\n"
                 "p.capture=fake\n"
+                "def fake_scan(name,group,max_photos,max_scrolls,check):\n"
+                "    _,images=fake(name,group,[1],check,False)\n"
+                "    return {'count':1,'scrolls':1,'position_restored':True},images\n"
+                "p.scan=fake_scan\n"
                 "r.mcp.run()\n",encoding="utf-8")
             params=StdioServerParameters(command=sys.executable,args=[str(fixture)])
             async with stdio_client(params) as (read,write), ClientSession(read,write) as session:
@@ -71,6 +77,11 @@ class ReadOnlyMcpTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(images),1)
                 self.assertEqual(images[0].mime_type,"image/jpeg")
                 self.assertGreater(len(images[0].data),100)
+                denied=await session.call_tool("scan_photos",{"chat_name":"TEST_PHOTO","confirm_content":True})
+                self.assertTrue(denied.is_error)
+                result=await session.call_tool("scan_photos",{"chat_name":"TEST_PHOTO","confirm_content":True,"confirm_scroll":True})
+                self.assertFalse(result.is_error)
+                self.assertEqual(len([x for x in result.content if isinstance(x,ImageContent)]),1)
 
 if __name__ == "__main__":
     unittest.main()

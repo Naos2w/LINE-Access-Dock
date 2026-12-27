@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
+import time
 
 POLICY = "photo-permissions.json"
 MAX_PIXELS = 12_000_000
@@ -97,7 +99,7 @@ def foreground_uncovered(hwnd, rects):
             if desktop.root_at(x,y)!=hwnd:
                 raise ValueError("Photo area is obscured")
 
-def snapshot(name, group):
+def snapshot(name, group, include_scroll=False):
     from accessible_line.line_ui import LineUi, live_windows
     from accessible_line.winapi import line_top_windows
     from accessible_line.line_ui import LiveDesktop
@@ -114,7 +116,26 @@ def snapshot(name, group):
         raise ValueError("Window exceeds capture size limit")
     rects=photo_rects(p,client)
     foreground_uncovered(hwnd,rects)
-    return hwnd,known.pid,client,rects
+    basic=(hwnd,known.pid,client,rects)
+    if not include_scroll:
+        return basic
+    from accessible_line.line_ui import _message_list
+    lst=_message_list(p)
+    bounds=tuple(lst.rect())
+    if not contains(client,bounds) or min(bounds[2]-bounds[0],bounds[3]-bounds[1])<48:
+        raise ValueError("Invalid message list geometry")
+    x,y=(bounds[0]+bounds[2])//2,(bounds[1]+bounds[3])//2
+    foreground_uncovered(hwnd,[(x,y,x+1,y+1)])
+    # Keep a temporary, private viewport anchor; never return message names or hashes.
+    anchors=[]
+    for node in lst.children():
+        if node.control_type in ("Text","Image"):
+            rect=tuple(node.rect())
+            if overlaps(bounds,rect):
+                anchors.append((hashlib.sha256(node.name.encode("utf-8")).digest(),rect))
+    if not anchors:
+        raise ValueError("Cannot verify viewport position")
+    return basic+(bounds,tuple(anchors))
 
 def crop_client(img,client,rect):
     l,t,r,b=client
@@ -183,4 +204,137 @@ def capture(name,group,indices,check,metadata_only):
     try:
         return worker.call(perform,timeout=12)
     finally:
+        worker.close()
+
+MAX_SCROLLS = 8
+
+def scan_pages(snapshot_fn, grab, wheel, guard, *, max_photos, max_scrolls, settle, active):
+    """Bounded older-page scan; reverse wheel steps only while the same viewport is safe."""
+    if type(max_photos) is not int or not 1 <= max_photos <= MAX_IMAGES:
+        raise ValueError("Invalid photo limit")
+    if type(max_scrolls) is not int or not 1 <= max_scrolls <= MAX_SCROLLS:
+        raise ValueError("Invalid scroll limit")
+    guard()
+    initial=snapshot_fn()
+    identity=initial[:3]+(initial[4],)
+    def stable():
+        guard()
+        state=snapshot_fn()
+        guard()
+        if state[:3]+(state[4],)!=identity:
+            raise ValueError("Chat or window changed")
+        return state
+    images=[]
+    seen=set()
+    steps=0
+    restored=True
+    stop="scroll_limit"
+    state=initial
+    try:
+        for page in range(max_scrolls+1):
+            if not active():
+                raise ValueError("Photo scan deadline exceeded")
+            for rect in reversed(state[3]):
+                if stable()!=state:
+                    raise ValueError("Photo layout changed")
+                data=grab(state,rect)
+                if stable()!=state:
+                    raise ValueError("Photo layout changed")
+                digest=hashlib.sha256(data.encode("ascii")).digest()
+                if digest not in seen:
+                    seen.add(digest)
+                    images.append(data)
+                if len(images)>=max_photos:
+                    stop="photo_limit"
+                    break
+            if len(images)>=max_photos or page==max_scrolls:
+                break
+            before=stable()
+            if before!=state:
+                raise ValueError("Photo layout changed")
+            wheel(before,1)
+            steps+=1
+            settle()
+            state=stable()
+            if state==before:
+                stop="no_viewport_change"
+                break
+    finally:
+        if steps:
+            restored=False
+            # Do not fight the user or send input after a guard failure or timeout.
+            try:
+                for _ in range(steps):
+                    if not active():
+                        break
+                    now=stable()
+                    if now==initial:
+                        restored=True
+                        break
+                    wheel(now,-1)
+                    settle()
+                if not restored and active():
+                    restored=stable()==initial
+            except Exception:
+                restored=False
+    guard()
+    return {"count":len(images),"scrolls":steps,"position_restored":restored,
+            "stop_reason":stop,"order":"newer_to_older"},images
+
+def scan(name,group,max_photos,max_scrolls,check):
+    """Only posted wheel events in the authorized foreground message list."""
+    from accessible_line.worker import UiaWorker
+    from accessible_line.line_ui import InputGuard, LiveDesktop
+    from accessible_line.postinput import LivePoster
+    from PIL import ImageGrab
+    cancelled=threading.Event()
+    def perform():
+        import ctypes
+        u=ctypes.windll.user32
+        u.SetThreadDpiAwarenessContext.argtypes=[ctypes.c_void_p]
+        u.SetThreadDpiAwarenessContext.restype=ctypes.c_void_p
+        prev=u.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+        if not prev:
+            raise ValueError("DPI context unavailable")
+        try:
+            desktop=LiveDesktop()
+            poster=LivePoster()
+            input_guard=InputGuard(desktop,lambda:True)
+            input_guard.begin(wait=2.5,always=True)
+            deadline=time.monotonic()+24
+            def active():
+                return not cancelled.is_set() and time.monotonic()<deadline
+            def guard():
+                if not active():
+                    raise ValueError("Photo scan deadline exceeded")
+                check()
+                input_guard.check_always()
+            def state():
+                guard()
+                return snapshot(name,group,True)
+            def wheel(current,direction):
+                guard()
+                if state()!=current:
+                    raise ValueError("Viewport changed before scroll")
+                hwnd,_,_,_,bounds,_=current
+                x=(bounds[0]+bounds[2])//2
+                y=(bounds[1]+bounds[3])//2
+                foreground_uncovered(hwnd,[(x,y,x+1,y+1)])
+                guard()
+                poster.wheel(hwnd,x,y,direction)
+            def grab(current,rect):
+                guard()
+                hwnd,_,client,_,_,_=current
+                with ImageGrab.grab(window=hwnd) as img:
+                    with crop_client(img,client,rect) as crop:
+                        return encode_crop(crop)
+            return scan_pages(state,grab,wheel,guard,max_photos=max_photos,
+                max_scrolls=max_scrolls,settle=lambda:time.sleep(0.45),active=active)
+        finally:
+            u.SetThreadDpiAwarenessContext(ctypes.c_void_p(prev))
+    worker=UiaWorker()
+    try:
+        return worker.call(perform,timeout=30)
+    finally:
+        cancelled.set()
         worker.close()

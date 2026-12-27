@@ -87,3 +87,43 @@ class Photos(unittest.TestCase):
                 dock.photo_pending.clear()
                 dock.leave_photo_permissions()
                 self.assertEqual(p.photo_names(root,raw,["TEST_PHOTO"]),{"TEST_PHOTO"})
+    def test_scan_bounded_deduplicates_and_restores(self):
+        pos=[0]
+        rect=(2,2,60,60)
+        def state():
+            return (1,2,(0,0,100,100),[rect],(0,0,100,100),(pos[0],))
+        calls=[]
+        def wheel(current,direction):
+            self.assertEqual(current,state())
+            calls.append(direction)
+            pos[0]=max(0,min(3,pos[0]+direction))
+        meta,images=p.scan_pages(state,lambda st,r: "older" if pos[0]>=2 else "first",
+            wheel,lambda:None,max_photos=2,max_scrolls=3,settle=lambda:None,active=lambda:True)
+        self.assertEqual(images,["first","older"])
+        self.assertEqual(calls,[1,1,-1,-1])
+        self.assertTrue(meta["position_restored"])
+        self.assertEqual(meta["scrolls"],2)
+
+    def test_scan_never_scrolls_after_user_interaction(self):
+        pos=[0]
+        def state():
+            return (1,2,(0,0,100,100),[],(0,0,100,100),(pos[0],))
+        def guard():
+            if pos[0]: raise ValueError("user input")
+        def wheel(st,direction):
+            self.assertEqual(direction,1)
+            pos[0]+=1
+        with self.assertRaises(ValueError):
+            p.scan_pages(state,lambda *_:None,wheel,guard,max_photos=1,max_scrolls=2,
+                settle=lambda:None,active=lambda:True)
+        self.assertEqual(pos[0],1)
+
+    def test_scan_zero_images_and_no_movement(self):
+        state=lambda:(1,2,(0,0,100,100),[],(0,0,100,100),(0,))
+        calls=[]
+        meta,images=p.scan_pages(state,lambda *_:None,lambda _,d:calls.append(d),lambda:None,
+            max_photos=3,max_scrolls=8,settle=lambda:None,active=lambda:True)
+        self.assertEqual(calls,[1])
+        self.assertEqual(images,[])
+        self.assertEqual(meta["stop_reason"],"no_viewport_change")
+        self.assertTrue(meta["position_restored"])
