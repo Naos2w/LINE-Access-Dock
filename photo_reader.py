@@ -900,9 +900,20 @@ def run_photo_batch(session,batch_size=3,cancel=False):
                     if len(verified)!=1:raise ValueError("Ambiguous stitched tile")
                     key,i=verified[0]
                     try:
-                        data=capture_preview(hwnd,session.name,rect,guard,cleanup_guard,
-                            lambda:state()==st,lambda image:session.stitch.verify_tile(key,i,image))
-                        return data,"preview"
+                        for preview_attempt in range(2):
+                            try:
+                                data=capture_preview(hwnd,session.name,rect,guard,cleanup_guard,
+                                    lambda:state()==st,lambda image:session.stitch.verify_tile(key,i,image))
+                                return data,"preview"
+                            except UnavailablePhoto as exc:
+                                # A native click may be ignored while the viewer is
+                                # initializing. Retry only that case, or a transient
+                                # thumb mismatch, once and within the time budget.
+                                if (preview_attempt or str(exc) not in ("Photo preview not opened","Current thumbnail differs from stitched tile")
+                                    or time.monotonic()+5>=restore_deadline):raise
+                                guard();time.sleep(.35)
+                                if state()!=st:raise ValueError("Preview retry tile changed")
+                                foreground_uncovered(hwnd,[rect])
                     except UnavailablePhoto:
                         if not session.query.thumbnail_fallback:raise
                         # Never bypass a safety error.
@@ -1007,7 +1018,7 @@ class RowStitch:
             row["layout"]=layout
             signatures=[]
             for box in layout[0]:
-                with canvas.crop(box) as tile:signatures.append(self.signature(tile))
+                with canvas.crop(box) as tile:signatures.append((self.signature(tile),self.core_signature(tile)))
             row["signatures"]=tuple(signatures);self.release(row)
 
     def layout(self,key):
@@ -1024,9 +1035,40 @@ class RowStitch:
         with image.convert("RGB").resize((8,8),Image.Resampling.BILINEAR) as thumb:
             return tuple(thumb.tobytes())
 
+    @staticmethod
+    def core_signature(image,dx=0,dy=0):
+        # Ignore rounded corners, seams and transient edge overlays. The
+        # small translation is bounded inside the *same* verified tile.
+        from PIL import Image
+        w,h=image.size
+        x,y=round(w*.16),round(h*.16)
+        with image.crop((x+dx,y+dy,w-x+dx,h-y+dy)) as core:
+            with core.convert("RGB").resize((12,12),Image.Resampling.BILINEAR) as sampled:
+                return tuple(sampled.tobytes())
+
+    @staticmethod
+    def signature_distance(a,b):
+        return sum(abs(x-y) for x,y in zip(a,b))/len(a)
+
     def verify_tile(self,key,index,image):
-        current=self.signature(image);expected=self.rows[key]["signatures"][index]
-        return sum(abs(a-b) for a,b in zip(current,expected))/len(expected)<=10
+        row=self.rows[key]
+        current=self.signature(image);expected,core=row["signatures"][index]
+        distance=self.signature_distance
+        if distance(current,expected)<=10:return True
+        # Relocate only within the exact UIA row and cell. Require a strong,
+        # unique match to the stored core; never replace the reference with
+        # an unverified later frame or search an adjacent cell.
+        if distance(current,expected)>30:return False
+        w,h=image.size;dx,dy=max(1,round(w*.025)),max(1,round(h*.025))
+        if max(max(core[c::3])-min(core[c::3]) for c in range(3))<35:return False
+        for x,y in ((0,0),(-dx,0),(dx,0),(0,-dy),(0,dy),(-dx,-dy),(dx,dy),(-dx,dy),(dx,-dy)):
+            candidate=self.core_signature(image,x,y)
+            score=distance(candidate,core)
+            if score>8:continue
+            if any(distance(candidate,other[1])<score+4 for i,other in enumerate(row["signatures"]) if i!=index):
+                continue
+            return True
+        return False
 
     def can_attempt(self,key,index):
         return self.rows[key]["attempts"].get(index,0)<3
@@ -1509,13 +1551,19 @@ def capture_preview(chat_hwnd,title,tile,guard,cleanup_guard,verify_tile=lambda:
             if viewer is None:raise UnavailablePhoto("Photo preview not opened")
             rect=_render_region(root,viewer)
             # Wait briefly for the already-selected thumbnail's preview; no other input.
-            for _ in range(4):
+            last_frame=None
+            for _ in range(5):
                 guard();foreground_uncovered(viewer,[rect])
                 with ImageGrab.grab(bbox=rect,all_screens=True) as frame:
-                    crop=visible_preview_crop(frame,thumbnail)
-                    if crop is not None:
-                        with crop:return encode_crop(crop)
-                time.sleep(.20)
+                    # Exact identical frames cannot produce a different match.
+                    # Keep only the digest; wait for actual rendering changes.
+                    digest=hashlib.sha256(frame.tobytes()).digest()
+                    if digest!=last_frame:
+                        last_frame=digest
+                        crop=visible_preview_crop(frame,thumbnail)
+                        if crop is not None:
+                            with crop:return encode_crop(crop)
+                time.sleep(.25)
             raise UnavailablePhoto("Preview does not match selected thumbnail")
         finally:
             if viewer is None:

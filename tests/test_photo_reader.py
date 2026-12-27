@@ -321,6 +321,23 @@ class TileTests(unittest.TestCase):
             st.mark_read("row",i)
         self.assertEqual(st.counts()["incomplete_messages"],0)
 
+    def test_relocalize_tile_with_changed_border_not_different_core(self):
+        from photo_reader import RowStitch
+        tile=pattern(109,109,15)
+        row=RowStitch()
+        row.rows["row"]={"signatures":((row.signature(tile),row.core_signature(tile)),)}
+        changed=tile.copy()
+        d=ImageDraw.Draw(changed)
+        d.rectangle((0,0,108,9),fill=(25,25,25))
+        d.rectangle((0,99,108,108),fill=(25,25,25))
+        self.assertGreater(row.signature_distance(row.signature(tile),row.signature(changed)),10)
+        self.assertTrue(row.verify_tile("row",0,changed))
+        unrelated=Image.new("RGB",tile.size,(250,250,250))
+        self.assertFalse(row.verify_tile("row",0,unrelated))
+        # Strong core similarity alone must not resolve an ambiguous cell.
+        row.rows["row"]["signatures"]+=((row.signature(tile),row.core_signature(tile)),)
+        self.assertFalse(row.verify_tile("row",0,changed))
+
     def test_album_with_dark_photo_band_still_has_eight_tiles(self):
         row=Image.new("RGB",(384,508),(43,43,43))
         for y in range(4):
