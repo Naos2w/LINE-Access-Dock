@@ -61,3 +61,29 @@ class Photos(unittest.TestCase):
             self.assertEqual(crop.getpixel((85,85)),(255,0,0))
         with self.assertRaises(ValueError):
             p.crop_client(img,(0,0,181,140),(0,0,90,90))
+    def test_inline_photo_permission_staging_and_apply(self):
+        from access_dock import Dock
+        from unittest.mock import MagicMock
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            raw=b"fixture policy"
+            (root/"readonly-config.json").write_bytes(raw)
+            dock=Dock.__new__(Dock)
+            dock.modal=False; dock.pending={}; dock.intents={}; dock.commit_requested=False
+            dock.active_kind=None; dock.restore_data=None; dock.current=None
+            dock.status=MagicMock(); dock.store=MagicMock()
+            dock.store.load.return_value=({"chats":[{"name":"TEST_PHOTO","read":True}]},raw)
+            with patch("access_dock.ROOT",root):
+                dock.photo_permissions()
+                self.assertTrue(dock.photo_mode)
+                self.assertFalse(dock.modal)
+                self.assertEqual(dock.photo_pending,set())
+                self.assertFalse((root/p.POLICY).exists())
+                dock.photo_pending.add("TEST_PHOTO")
+                dock.commit()
+                self.assertFalse(dock.photo_mode)
+                self.assertEqual(p.photo_names(root,raw,["TEST_PHOTO"]),{"TEST_PHOTO"})
+                dock.photo_permissions()
+                dock.photo_pending.clear()
+                dock.leave_photo_permissions()
+                self.assertEqual(p.photo_names(root,raw,["TEST_PHOTO"]),{"TEST_PHOTO"})

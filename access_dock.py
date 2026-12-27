@@ -277,6 +277,11 @@ class Dock:
         self.review=False
         self.edit_mode=False
         self.backup_mode=False
+        self.photo_mode=False
+        self.photo_raw=None
+        self.photo_list=[]
+        self.photo_original=set()
+        self.photo_pending=set()
         self.restore_data=None
         self.restore_diff=[]
         self.modal=False
@@ -430,6 +435,7 @@ class Dock:
         if self.commit_requested or self.active_kind=="commit":
             self.status.set("正在套用，請稍候")
             return
+        self.photo_mode=False
         self.expanded=False
         self.current=None
         if self.inflight:
@@ -474,6 +480,10 @@ class Dock:
         self.widgets=[]
         existing=rules(self.data)
         p=self.colors
+        if self.photo_mode:
+            self.draw_photo_permissions()
+            self.refresh_footer()
+            return
         if self.edit_mode and self.backup_mode:
             self.draw_backups()
             self.refresh_footer()
@@ -526,6 +536,9 @@ class Dock:
         self.refresh_footer()
 
     def toggle_edit(self):
+        if self.photo_mode:
+            self.leave_photo_permissions()
+            return
         if self.commit_requested or self.active_kind=="commit":
             return
         if self.restore_data is not None:
@@ -633,41 +646,89 @@ class Dock:
         ttk.Button(row,text="備份",command=self.backup_now,width=5).pack(side="right",padx=3)
 
     def photo_permissions(self):
-        if self.modal or self.pending or self.intents or self.commit_requested:
+        if self.modal or self.pending or self.intents or self.commit_requested or self.active_kind=="commit" or self.restore_data is not None:
             self.status.set("請先套用或清除待選項目")
             return
-        from photo_reader import photo_names, save_permissions
+        from photo_reader import photo_names
         try:
             data,raw=self.store.load()
-            names=sorted(n for n,c in rules(data).items() if c.get("read"))
-            approved=photo_names(ROOT,raw,names)
+            self.photo_list=sorted((n for n,c in rules(data).items() if c.get("read")),key=str.casefold)
+            self.photo_original=photo_names(ROOT,raw,self.photo_list)
+            self.photo_pending=set(self.photo_original)
+            self.photo_raw=raw
         except Exception:
-            self.status.set("無法安全載入授權")
+            self.status.set("無法安全載入照片授權")
             return
-        self.modal=True
-        dialog=tk.Toplevel(self.root)
-        dialog.title("LINE 照片授權")
-        dialog.attributes("-topmost",True)
-        dialog.geometry("340x360")
-        ttk.Label(dialog,text="僅已授權聊天室；允許 AI 按需擷取可見照片。文字權限變更後須重新確認。",wraplength=310).pack(fill="x",padx=12,pady=10)
-        lst=tk.Listbox(dialog,selectmode="multiple",exportselection=False)
-        lst.pack(fill="both",expand=True,padx=12,pady=4)
-        for i,name in enumerate(names):
-            lst.insert("end",name)
-            if name in approved:
-                lst.selection_set(i)
-        def finish():
-            self.modal=False
-            dialog.destroy()
-        def apply():
-            try:
-                save_permissions(ROOT,raw,[names[i] for i in lst.curselection()])
-                self.status.set("照片授權已更新")
-                finish()
-            except Exception:
-                messagebox.showerror("照片授權","設定已變更，請重新開啟授權。",parent=dialog)
-        ttk.Button(dialog,text="套用",command=apply).pack(fill="x",padx=12,pady=8)
-        dialog.protocol("WM_DELETE_WINDOW",finish)
+        self.photo_mode=True
+        self.status.set("點選聊天室，最後按套用")
+        if self.current:
+            self.draw(self.current)
+
+    def leave_photo_permissions(self):
+        dirty=self.photo_pending!=self.photo_original
+        self.photo_mode=False
+        self.photo_raw=None
+        self.photo_pending=set()
+        self.photo_original=set()
+        self.status.set("照片授權未套用" if dirty else "已返回授權管理")
+        if self.current:
+            self.draw(self.current)
+
+    def draw_photo_permissions(self):
+        p=self.colors
+        f=self.new_panel()
+        nav=tk.Frame(f,bg=p["base"])
+        nav.pack(fill="x",padx=4,pady=3)
+        tk.Label(nav,text="照片授權",fg=p["accent"],bg=p["base"]).pack(side="left",padx=3)
+        ttk.Button(nav,text="返回",width=5,command=self.leave_photo_permissions).pack(side="right")
+        ttk.Label(f,text="僅允許 AI 按需讀取可見照片；需獨立授權。",wraplength=232).pack(fill="x",padx=4,pady=3)
+        view=self.list_widget(f)
+        names=self.photo_list
+        def label(n):
+            return ("✓  " if n in self.photo_pending else "□  ")+n
+        for n in names:
+            view.insert("end",label(n))
+        def toggle(event):
+            if not names:
+                return "break"
+            ix=view.nearest(event.y)
+            box=view.bbox(ix)
+            if box is None or not (box[1]<=event.y<box[1]+box[3]):
+                return "break"
+            name=names[ix]
+            if name in self.photo_pending:
+                self.photo_pending.remove(name)
+            else:
+                self.photo_pending.add(name)
+            y=view.yview()[0]
+            view.delete(ix)
+            view.insert(ix,label(name))
+            view.yview_moveto(y)
+            self.status.set(f"照片授權 {len(self.photo_pending)} 項 · 尚未套用")
+            self.refresh_footer()
+            return "break"
+        view.bind("<Button-1>",toggle)
+        ttk.Label(f,text="變更文字授權後須重新確認。",wraplength=232).pack(fill="x",padx=4,pady=4)
+
+    def apply_photo_permissions(self):
+        if not self.photo_mode or self.photo_raw is None:
+            return
+        from photo_reader import save_permissions
+        try:
+            _,raw=self.store.load()
+            if raw!=self.photo_raw:
+                raise ValueError("Text policy changed")
+            save_permissions(ROOT,raw,self.photo_pending)
+            count=len(self.photo_pending)
+            self.photo_mode=False
+            self.photo_raw=None
+            self.photo_pending=set()
+            self.photo_original=set()
+            self.status.set(f"已儲存 {count} 項照片授權")
+        except Exception:
+            self.status.set("照片授權未寫入；請返回再試")
+        if self.current:
+            self.draw(self.current)
 
     def check_update(self):
         if self.modal or self.pending or self.intents or self.commit_requested or self.restore_data:
@@ -804,6 +865,12 @@ class Dock:
         if self.current:self.draw(self.current)
 
     def refresh_footer(self):
+        if self.photo_mode:
+            n=len(self.photo_pending ^ self.photo_original)
+            self.review_btn.configure(text="返回")
+            self.apply_btn.configure(text=f"套用照片 ({n})",state="normal" if n else "disabled")
+            self.clear_btn.configure(state="normal" if n else "disabled")
+            return
         n=len(self.restore_diff) if self.restore_data is not None else len(self.pending)+len(self.intents)
         busy=self.commit_requested or self.active_kind=="commit"
         self.review_btn.configure(text="返回" if self.edit_mode else "編輯")
@@ -827,6 +894,12 @@ class Dock:
             self.draw(self.current)
 
     def clear(self):
+        if self.photo_mode:
+            self.photo_pending=set(self.photo_original)
+            self.status.set("已清除未套用的照片變更")
+            if self.current:
+                self.draw(self.current)
+            return
         if self.active_kind=="commit" or self.commit_requested:
             return
         self.pending.clear()
@@ -853,6 +926,9 @@ class Dock:
             self.draw(self.current)
 
     def commit(self):
+        if self.photo_mode:
+            self.apply_photo_permissions()
+            return
         # This inline Apply button is the user's explicit confirmation. No modal.
         if self.restore_data is not None:
             self.apply_restore()
