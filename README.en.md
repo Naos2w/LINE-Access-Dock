@@ -63,3 +63,7 @@ Optional per-tile preview: explicitly set confirm_preview=true on start and ever
 ### v0.3.1 preview stability
 
 Prefer matching the photo region after identifying the native viewer's title bar and side letterboxing, without lowering the image-match threshold. When Windows / Qt temporarily exposes an invalid foreground window or process ID during preview opening, recheck the identity within a bounded wait without forcing focus. After closing, wait for the original group to regain foreground and keep checking user input. Stop on an unrelated window or authorization change. Previews are not original files and may still include LINE UI or overlays.
+
+### v0.3.2 photo search diagnostics
+
+Aborted searches return a fixed reason code and phase, distinguishing user input, policy changes, window or layout verification problems, timeouts and unclassified errors. Arbitrary exception text and tracebacks are never returned. The search stops without further scrolling and the original position may not be restored. Existing bounded preview retries and safety guards remain unchanged.
