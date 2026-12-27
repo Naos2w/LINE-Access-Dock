@@ -91,7 +91,7 @@ class Photos(unittest.TestCase):
         pos=[0]
         rect=(2,2,60,60)
         def state():
-            return (1,2,(0,0,100,100),[rect],(0,0,100,100),(pos[0],))
+            return (1,2,(0,0,100,100),[rect],(0,0,100,100),((b"row",(0,pos[0],100,pos[0]+50)),))
         calls=[]
         def wheel(current,direction):
             self.assertEqual(current,state())
@@ -107,7 +107,7 @@ class Photos(unittest.TestCase):
     def test_scan_never_scrolls_after_user_interaction(self):
         pos=[0]
         def state():
-            return (1,2,(0,0,100,100),[],(0,0,100,100),(pos[0],))
+            return (1,2,(0,0,100,100),[],(0,0,100,100),((b"row",(0,pos[0],100,pos[0]+50)),))
         def guard():
             if pos[0]: raise ValueError("user input")
         def wheel(st,direction):
@@ -119,7 +119,7 @@ class Photos(unittest.TestCase):
         self.assertEqual(pos[0],1)
 
     def test_scan_zero_images_and_no_movement(self):
-        state=lambda:(1,2,(0,0,100,100),[],(0,0,100,100),(0,))
+        state=lambda:(1,2,(0,0,100,100),[],(0,0,100,100),((b"row",(0,0,100,50)),))
         calls=[]
         meta,images=p.scan_pages(state,lambda *_:None,lambda _,d:calls.append(d),lambda:None,
             max_photos=3,max_scrolls=8,settle=lambda:None,active=lambda:True)
@@ -127,3 +127,39 @@ class Photos(unittest.TestCase):
         self.assertEqual(images,[])
         self.assertEqual(meta["stop_reason"],"no_viewport_change")
         self.assertTrue(meta["position_restored"])
+
+    def test_viewport_offset_requires_multiple_unique_anchors(self):
+        a=(1,2,(0,0,100,100),[],(0,0,100,100),((b"a",(0,0,50,30)),(b"b",(0,40,50,70))))
+        b=a[:5]+(((b"a",(0,91,50,121)),(b"b",(0,131,50,161))),)
+        self.assertEqual(p.viewport_offset(a,b),91)
+        self.assertIsNone(p.viewport_offset(a,b[:5]+((b[5][0],),)))
+
+    def test_placeholder_is_not_a_photo(self):
+        img=Image.new("RGB",(368,146),(43,43,43))
+        d=ImageDraw.Draw(img)
+        d.rounded_rectangle((65,25,142,102),radius=15,fill=(80,80,80))
+        d.rectangle((89,49,117,77),fill=(125,125,125))
+        d.polygon([(92,73),(101,61),(115,73)],fill=(95,95,95))
+        self.assertTrue(p.looks_like_placeholder(img))
+        with self.assertRaises(p.UnavailablePhoto):p.encode_crop(img)
+        img=Image.new("RGB",(300,180),(43,43,43))
+        d=ImageDraw.Draw(img)
+        d.rectangle((55,10,245,170),fill=(98,98,98))
+        for y in range(10,170,5):
+            d.line((55,y,245,y),fill=(90+y%51,100+y%37,75+y%42),width=3)
+        self.assertFalse(p.looks_like_placeholder(img))
+
+    def test_search_budget_leaves_time_for_restoration(self):
+        pos=[0]
+        def state():
+            return (1,2,(0,0,100,100),[],(0,0,100,100),((b"a",(0,pos[0]*91,50,pos[0]*91+20)),))
+        def wheel(st,direction):
+            self.assertEqual(st,state())
+            pos[0]+=direction
+        meta,images=p.scan_pages(state,lambda *_:None,wheel,lambda:None,max_photos=1,max_scrolls=8,
+            settle=lambda:None,active=lambda:True,search_active=lambda:pos[0]<2)
+        self.assertEqual(meta["scrolls"],2)
+        self.assertTrue(meta["position_restored"])
+        self.assertEqual(meta["stop_reason"],"search_time_limit")
+        self.assertEqual(pos[0],0)
+        self.assertEqual(images,[])

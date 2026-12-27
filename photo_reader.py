@@ -57,17 +57,24 @@ def contains(outer, inner):
 def overlaps(a,b):
     return max(a[0],b[0]) < min(a[2],b[2]) and max(a[1],b[1]) < min(a[3],b[3])
 
-def photo_rects(panel, client):
-    from accessible_line.line_ui import _message_list
+def photo_rows(lst,client,include_anchors=False):
     from accessible_line.parsing import media_kind
-    lst = _message_list(panel)
-    bounds = tuple(lst.rect())
-    result = []
+    bounds=tuple(lst.rect())
+    result=[]
+    anchors=[]
     for node in lst.children():
-        if node.control_type not in ("Text", "Image") or media_kind(node.name) != "photo":
+        rect=tuple(node.rect())
+        if not overlaps(bounds,rect):
             continue
-        rect = tuple(node.rect())
-        l,t,r,b = rect
+        kind=node.control_type
+        if kind not in ("Text","Image"):
+            continue
+        name=node.name
+        if include_anchors:
+            anchors.append((hashlib.sha256(name.encode("utf-8")).digest(),rect))
+        if media_kind(name)!="photo":
+            continue
+        l,t,r,b=rect
         if not contains(bounds,rect) or not contains(client,rect):
             continue
         if not (48 <= r-l <= MAX_SIDE*2 and 48 <= b-t <= MAX_SIDE*2 and (r-l)*(b-t) <= MAX_PIXELS):
@@ -75,7 +82,12 @@ def photo_rects(panel, client):
         if any(overlaps(rect,old) for old in result):
             raise ValueError("Ambiguous overlapping photo controls")
         result.append(rect)
-    return sorted(result,key=lambda v:(v[1],v[0]))
+    return sorted(result,key=lambda v:(v[1],v[0])),tuple(anchors)
+
+def photo_rects(panel,client):
+    from accessible_line.line_ui import _message_list
+    return photo_rows(_message_list(panel),client)[0]
+
 
 def window_bounds(hwnd):
     import win32gui
@@ -114,28 +126,22 @@ def snapshot(name, group, include_scroll=False):
     client=window_bounds(hwnd)
     if (client[2]-client[0])*(client[3]-client[1]) > MAX_PIXELS:
         raise ValueError("Window exceeds capture size limit")
-    rects=photo_rects(p,client)
+    from accessible_line.line_ui import _message_list
+    lst=_message_list(p)
+    rects,anchors=photo_rows(lst,client,include_scroll)
     foreground_uncovered(hwnd,rects)
     basic=(hwnd,known.pid,client,rects)
     if not include_scroll:
         return basic
-    from accessible_line.line_ui import _message_list
-    lst=_message_list(p)
     bounds=tuple(lst.rect())
     if not contains(client,bounds) or min(bounds[2]-bounds[0],bounds[3]-bounds[1])<48:
         raise ValueError("Invalid message list geometry")
     x,y=(bounds[0]+bounds[2])//2,(bounds[1]+bounds[3])//2
     foreground_uncovered(hwnd,[(x,y,x+1,y+1)])
-    # Keep a temporary, private viewport anchor; never return message names or hashes.
-    anchors=[]
-    for node in lst.children():
-        if node.control_type in ("Text","Image"):
-            rect=tuple(node.rect())
-            if overlaps(bounds,rect):
-                anchors.append((hashlib.sha256(node.name.encode("utf-8")).digest(),rect))
     if not anchors:
         raise ValueError("Cannot verify viewport position")
-    return basic+(bounds,tuple(anchors))
+    return basic+(bounds,anchors)
+
 
 def crop_client(img,client,rect):
     l,t,r,b=client
@@ -144,13 +150,82 @@ def crop_client(img,client,rect):
     x,y,z,w=rect
     return img.crop((x-l,y-t,z-l,w-t))
 
+class UnavailablePhoto(ValueError):
+    pass
+
+def looks_like_placeholder(img):
+    """Reject a small flat neutral square with a centred neutral placeholder icon.
+
+    Conservative heuristic: only a tightly shaped tile is rejected. Actual photo
+    availability still cannot be inferred exclusively from a UIA media label.
+    """
+    from collections import Counter, deque
+    probe=img.convert("RGB")
+    probe.thumbnail((600,600))
+    w,h=probe.size
+    px=probe.get_flattened_data() if hasattr(probe,"get_flattened_data") else list(probe.getdata())
+    if w<45 or h<45:
+        return False
+    neutral=[((r+g+b)//3 if max(r,g,b)-min(r,g,b)<=5 else -100) for r,g,b in px]
+    counts=Counter((v//8)*8+4 for v in neutral if v>=0)
+    for tone,n in counts.most_common(6):
+        if n<1400:
+            continue
+        mask=bytearray(abs(v-tone)<=8 for v in neutral)
+        for seed in range(w*h):
+            if not mask[seed]:
+                continue
+            mask[seed]=0
+            q=deque([seed])
+            minx=maxx=seed%w
+            miny=maxy=seed//w
+            total=0
+            while q:
+                i=q.popleft()
+                x,y=i%w,i//w
+                total+=1
+                minx=min(minx,x); maxx=max(maxx,x)
+                miny=min(miny,y); maxy=max(maxy,y)
+                for j in (i-1 if x else -1,i+1 if x+1<w else -1,
+                          i-w if y else -1,i+w if y+1<h else -1):
+                    if j>=0 and mask[j]:
+                        mask[j]=0
+                        q.append(j)
+            bw,bh=maxx-minx+1,maxy-miny+1
+            if not (40<=bw<=180 and 40<=bh<=180 and 0.85<=bw/bh<=1.18
+                    and 0.68<=total/(bw*bh)<=0.96):
+                continue
+            # The icon occupies a small central region; the surrounding tile is flat.
+            cx,cy=(minx+maxx)//2,(miny+maxy)//2
+            changes=[]
+            outside=0
+            for y in range(miny+bh//6,maxy-bh//6+1):
+                for x in range(minx+bw//6,maxx-bw//6+1):
+                    v=neutral[y*w+x]
+                    if abs(v-tone)>12:
+                        if v<0 or abs(v-tone)>85:
+                            outside+=1
+                        else:
+                            changes.append((x,y))
+            if len(changes)<bw*bh*0.035 or outside>bw*bh*0.015:
+                continue
+            xs,ys=zip(*changes)
+            iw,ih=max(xs)-min(xs)+1,max(ys)-min(ys)+1
+            if (0.2*bw<=iw<=0.55*bw and 0.2*bh<=ih<=0.55*bh and
+                abs((min(xs)+max(xs))/2-cx)<=bw*.12 and
+                abs((min(ys)+max(ys))/2-cy)<=bh*.12):
+                return True
+    return False
+
 def encode_crop(img):
     from PIL import Image
     img = img.convert("RGB")
     if img.width < 48 or img.height < 48 or img.width * img.height > MAX_PIXELS:
         raise ValueError("Invalid photo crop")
     if all(lo==hi for lo,hi in img.getextrema()):
-        raise ValueError("Blank or unavailable photo capture")
+        raise UnavailablePhoto("Blank or unavailable photo capture")
+    if looks_like_placeholder(img):
+        raise UnavailablePhoto("Photo thumbnail is not loaded")
     img.thumbnail((MAX_SIDE,MAX_SIDE),Image.Resampling.LANCZOS)
     out=io.BytesIO()
     img.save(out,format="JPEG",quality=88,optimize=True)
@@ -208,12 +283,28 @@ def capture(name,group,indices,check,metadata_only):
 
 MAX_SCROLLS = 8
 
-def scan_pages(snapshot_fn, grab, wheel, guard, *, max_photos, max_scrolls, settle, active):
+def viewport_offset(initial,current):
+    """Consistent displacement of unique, unchanged visible row anchors."""
+    from collections import Counter
+    a,b=initial[5],current[5]
+    ac,bc=Counter(k for k,_ in a),Counter(k for k,_ in b)
+    by_key={k:r for k,r in b if bc[k]==1}
+    offsets=[]
+    for key,r in a:
+        q=by_key.get(key)
+        if ac[key]==1 and q and r[0]==q[0] and r[2]==q[2] and r[3]-r[1]==q[3]-q[1]:
+            offsets.append(q[1]-r[1])
+    if len(offsets)>=2 and max(offsets)-min(offsets)<=2:
+        return sorted(offsets)[len(offsets)//2]
+    return None
+
+def scan_pages(snapshot_fn, grab, wheel, guard, *, max_photos, max_scrolls, settle, active, search_active=None):
     """Bounded older-page scan; reverse wheel steps only while the same viewport is safe."""
     if type(max_photos) is not int or not 1 <= max_photos <= MAX_IMAGES:
         raise ValueError("Invalid photo limit")
     if type(max_scrolls) is not int or not 1 <= max_scrolls <= MAX_SCROLLS:
         raise ValueError("Invalid scroll limit")
+    search_active=search_active or active
     guard()
     initial=snapshot_fn()
     identity=initial[:3]+(initial[4],)
@@ -224,22 +315,36 @@ def scan_pages(snapshot_fn, grab, wheel, guard, *, max_photos, max_scrolls, sett
         if state[:3]+(state[4],)!=identity:
             raise ValueError("Chat or window changed")
         return state
+    def restored_position(now):
+        return now==initial or (now[:3]+(now[4],)==identity and
+            viewport_offset(initial,now) in (-2,-1,0,1,2))
     images=[]
     seen=set()
     steps=0
+    scrolls=0
+    unavailable=0
     restored=True
     stop="scroll_limit"
     state=initial
     try:
         for page in range(max_scrolls+1):
-            if not active():
-                raise ValueError("Photo scan deadline exceeded")
+            if not search_active():
+                stop="search_time_limit"
+                break
             for rect in reversed(state[3]):
+                if not search_active():
+                    stop="search_time_limit"
+                    break
+                guard()
+                try:
+                    data=grab(state,rect)
+                except UnavailablePhoto:
+                    data=None
+                    unavailable+=1
                 if stable()!=state:
                     raise ValueError("Photo layout changed")
-                data=grab(state,rect)
-                if stable()!=state:
-                    raise ValueError("Photo layout changed")
+                if data is None:
+                    continue
                 digest=hashlib.sha256(data.encode("ascii")).digest()
                 if digest not in seen:
                     seen.add(digest)
@@ -247,16 +352,18 @@ def scan_pages(snapshot_fn, grab, wheel, guard, *, max_photos, max_scrolls, sett
                 if len(images)>=max_photos:
                     stop="photo_limit"
                     break
-            if len(images)>=max_photos or page==max_scrolls:
+            if len(images)>=max_photos or page==max_scrolls or not search_active():
+                if len(images)<max_photos and not search_active():
+                    stop="search_time_limit"
                 break
-            before=stable()
-            if before!=state:
-                raise ValueError("Photo layout changed")
+            before=state
             wheel(before,1)
             steps+=1
+            scrolls+=1
             settle()
             state=stable()
             if state==before:
+                steps-=1
                 stop="no_viewport_change"
                 break
     finally:
@@ -264,22 +371,31 @@ def scan_pages(snapshot_fn, grab, wheel, guard, *, max_photos, max_scrolls, sett
             restored=False
             # Do not fight the user or send input after a guard failure or timeout.
             try:
+                now=stable()
                 for _ in range(steps):
                     if not active():
                         break
-                    now=stable()
-                    if now==initial:
+                    if restored_position(now):
                         restored=True
                         break
                     wheel(now,-1)
                     settle()
+                    now=stable()
                 if not restored and active():
-                    restored=stable()==initial
+                    restored=restored_position(now)
+                # If inverse wheel motion was asymmetric, only try one corrective notch
+                # when matching anchors prove its direction and substantial displacement.
+                if not restored and active():
+                    delta=viewport_offset(initial,now)
+                    if delta is not None and abs(delta)>=45:
+                        wheel(now,-1 if delta>0 else 1)
+                        settle()
+                        restored=restored_position(stable())
             except Exception:
                 restored=False
     guard()
-    return {"count":len(images),"scrolls":steps,"position_restored":restored,
-            "stop_reason":stop,"order":"newer_to_older"},images
+    return {"count":len(images),"scrolls":scrolls,"position_restored":restored,
+            "stop_reason":stop,"unavailable_candidates":unavailable,"order":"newer_to_older"},images
 
 def scan(name,group,max_photos,max_scrolls,check):
     """Only posted wheel events in the authorized foreground message list."""
@@ -301,7 +417,8 @@ def scan(name,group,max_photos,max_scrolls,check):
             poster=LivePoster()
             input_guard=InputGuard(desktop,lambda:True)
             input_guard.begin(wait=2.5,always=True)
-            deadline=time.monotonic()+24
+            search_deadline=time.monotonic()+20
+            deadline=time.monotonic()+48
             def active():
                 return not cancelled.is_set() and time.monotonic()<deadline
             def guard():
@@ -314,9 +431,17 @@ def scan(name,group,max_photos,max_scrolls,check):
                 return snapshot(name,group,True)
             def wheel(current,direction):
                 guard()
-                if state()!=current:
+                hwnd,pid,client,_,bounds,_=current
+                if group:
+                    # Exact-title independent group windows cannot change chats in place.
+                    # Still validate the foreground, PID and client geometry before every post.
+                    import win32gui
+                    from accessible_line.winapi import line_top_windows
+                    if (win32gui.GetWindowText(hwnd)!=name or window_bounds(hwnd)!=client or
+                        not any(w.hwnd==hwnd and w.pid==pid and w.visible and not w.iconic for w in line_top_windows())):
+                        raise ValueError("Group window changed before scroll")
+                elif state()!=current:
                     raise ValueError("Viewport changed before scroll")
-                hwnd,_,_,_,bounds,_=current
                 x=(bounds[0]+bounds[2])//2
                 y=(bounds[1]+bounds[3])//2
                 foreground_uncovered(hwnd,[(x,y,x+1,y+1)])
@@ -329,12 +454,13 @@ def scan(name,group,max_photos,max_scrolls,check):
                     with crop_client(img,client,rect) as crop:
                         return encode_crop(crop)
             return scan_pages(state,grab,wheel,guard,max_photos=max_photos,
-                max_scrolls=max_scrolls,settle=lambda:time.sleep(0.45),active=active)
+                max_scrolls=max_scrolls,settle=lambda:time.sleep(0.45),active=active,
+                search_active=lambda:active() and time.monotonic()<search_deadline)
         finally:
             u.SetThreadDpiAwarenessContext(ctypes.c_void_p(prev))
     worker=UiaWorker()
     try:
-        return worker.call(perform,timeout=30)
+        return worker.call(perform,timeout=52)
     finally:
         cancelled.set()
         worker.close()

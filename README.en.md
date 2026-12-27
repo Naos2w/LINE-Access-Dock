@@ -48,3 +48,5 @@ Open Edit > Photo permissions and separately approve a text-allowlisted chat. An
 ## On-demand photo history scan (v0.2.1 candidate)
 
 Use scan_photos only for an already-open, foreground, separately photo-approved chat, with explicit consent for content and scrolling. Searches toward older messages: at most 3 photos and 8 wheel steps (6 by default). No chat switching, physical cursor movement, original media download, or background sync. Stops on user input, permission or window changes; attempts viewport restoration when safe and reports position_restored. Complete history and exact restoration are not guaranteed. The original read_photos remains scroll-free.
+
+Separate search and restoration time budgets; visible row anchors verify position within 2 pixels. Suspected unloaded neutral placeholder tiles are conservatively skipped and reported as unavailable_candidates (candidate occurrences, not unique photos); detection is heuristic. No opening or downloading originals.
